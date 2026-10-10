@@ -153,7 +153,7 @@ fn brain_state() -> Brain {
         exists: true,
         name,
         rules: rule_lines(),
-        threads: brain::vault::active_threads(),
+        threads: brain::vault::active_threads(&brain::scope::Scope::Global),
         notes: notes_in(&brain::knowledge_dir()),
         skills: list_stems(&brain::skills_dir()),
         days: dailies.len(),

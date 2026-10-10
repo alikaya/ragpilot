@@ -6,7 +6,8 @@ use std::path::Path;
 
 /// Bumped when the on-disk brain layout changes in a way that needs an upgrade
 /// step. An existing brain is never wiped — see [`super::init`].
-pub const SCHEMA_VERSION: u32 = 1;
+/// v2: rules, threads and log entries are scoped to a project (`scope.rs`).
+pub const SCHEMA_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct BrainConfig {

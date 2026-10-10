@@ -6,6 +6,23 @@ All notable changes to **ragpilot** are documented here. The format is based on
 
 ## [Unreleased]
 
+### Changed
+- **The brain is scoped to the project a session runs in.** Rules, open threads
+  and log entries now belong to a project (from the hook's `cwd`, or the MCP
+  server's root; the nearest registered ancestor wins), and a session sees only
+  its own project's records plus global ones. A rule noted in one project never
+  reaches another project's sessions. Records outside any registered project are
+  global. Project rules and threads live in `brain/projects/<id>/`.
+- **Vault writes are serialised.** Every write takes an exclusive lock on
+  `brain/.lock`, so concurrent sessions no longer overwrite each other's changes
+  to the thread list — in a test with ten parallel writers, the previous version
+  kept 5 of 10 in one round; the locked one kept 10 of 10 in every round.
+- **Schema v2.** On first use the v1 open-thread list, which mixes every project
+  and cannot be split reliably, is moved to `brain/unassigned/threads.md`, where
+  no session sees it until it is sorted. Rules stay global until they are sorted
+  into projects, so no session is left without them. Untagged log entries from
+  before v2 are shown to no session.
+
 ### Fixed
 - **The session-opening package showed the oldest open threads and no recent
   decisions.** Threads are appended, so the list ran oldest first; once it

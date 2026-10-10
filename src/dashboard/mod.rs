@@ -176,7 +176,7 @@ impl Server {
         let Some(text) = payload.get("text").and_then(|t| t.as_str()) else {
             return Response::text(400, "missing text");
         };
-        match crate::brain::vault::update_threads(&[], &[text.to_string()]) {
+        match crate::brain::vault::update_threads(&[], &[text.to_string()], &crate::brain::scope::Scope::Global) {
             Ok(_) => Response::json(r#"{"ok":true}"#.to_string()),
             Err(e) => Response::text(500, &format!("close failed: {e}")),
         }

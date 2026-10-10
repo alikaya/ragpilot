@@ -30,6 +30,7 @@ pub mod hooks;
 pub mod import;
 pub mod runtime;
 pub mod schedule;
+pub mod scope;
 pub mod session;
 pub mod vault;
 
@@ -54,6 +55,7 @@ index.lock
 .sessions.json
 .compile.json
 .missed-flush
+.lock
 .staging/
 *.tmp
 ";
@@ -170,10 +172,10 @@ pub async fn cmd_init(engine_override: Option<&str>) -> Result<()> {
     // An upgraded vault keeps its open work in the last session block. Carry it
     // into the standing list, or the loader — which prefers that list once it
     // holds anything — would quietly drop months of it.
-    if vault::active_threads().is_empty() {
+    if vault::active_threads(&scope::Scope::Global).is_empty() {
         let carried = vault::threads_from_dailies();
         if !carried.is_empty() {
-            vault::update_threads(&carried, &[])?;
+            vault::update_threads(&carried, &[], &scope::Scope::Global)?;
             println!("{} threads.md seeded with {} open thread(s) from the log", "✓".green(), carried.len());
         }
     }
@@ -250,7 +252,67 @@ fn commit_initial(root: &Path) {
 
 /// Bring an older brain forward. **Never destructive**: the schema version is
 /// rewritten, the user's settings are left exactly as they are.
+/// Bring a v1 vault to the scoped layout, once.
+///
+/// v1 had one list of open threads for every project. It cannot be split
+/// reliably — most items name no project — so it is moved aside to
+/// `unassigned/threads.md`, where no session sees it until it is sorted, and
+/// the global list starts empty. Rules are left where they are: moving them
+/// before they are sorted would leave every session with none.
+///
+/// Called on the paths that read or write scoped data, so a vault is never
+/// read with the old list leaking into every project. Cheap when already done.
+pub fn ensure_scoped() -> Result<()> {
+    if !exists() {
+        return Ok(());
+    }
+    if BrainConfig::load(&config_path())?.brain.schema_version >= 2 {
+        return Ok(());
+    }
+    vault::locked(|| {
+        // Re-check under the lock: another session may have just done it.
+        if BrainConfig::load(&config_path())?.brain.schema_version >= 2 {
+            return Ok(());
+        }
+        let threads = vault::threads_path();
+        if threads.exists() {
+            let aside = dir().join("unassigned");
+            std::fs::create_dir_all(&aside)?;
+            let target = aside.join("threads.md");
+            if !target.exists() {
+                std::fs::rename(&threads, &target)?;
+            }
+            std::fs::write(&threads, vault::threads_template(&now_date()))?;
+        }
+        let gitignore = dir().join(".gitignore");
+        if let Ok(text) = std::fs::read_to_string(&gitignore) {
+            if !text.lines().any(|l| l.trim() == ".lock") {
+                std::fs::write(&gitignore, format!("{}\n.lock\n", text.trim_end()))?;
+            }
+        }
+        set_schema_version(2)
+    })
+}
+
+fn set_schema_version(version: u32) -> Result<()> {
+    let path = config_path();
+    let text = std::fs::read_to_string(&path)?;
+    let updated: Vec<String> = text
+        .lines()
+        .map(|line| {
+            if line.trim_start().starts_with("schema_version") {
+                format!("schema_version = {version}")
+            } else {
+                line.to_string()
+            }
+        })
+        .collect();
+    std::fs::write(&path, updated.join("\n") + "\n")?;
+    Ok(())
+}
+
 fn upgrade_schema() -> Result<()> {
+    ensure_scoped()?;
     let path = config_path();
     let cfg = BrainConfig::load(&path)?;
     let found = cfg.brain.schema_version;
@@ -266,18 +328,7 @@ fn upgrade_schema() -> Result<()> {
         );
     }
 
-    let text = std::fs::read_to_string(&path)?;
-    let updated: Vec<String> = text
-        .lines()
-        .map(|line| {
-            if line.trim_start().starts_with("schema_version") {
-                format!("schema_version = {SCHEMA_VERSION}")
-            } else {
-                line.to_string()
-            }
-        })
-        .collect();
-    std::fs::write(&path, updated.join("\n") + "\n")?;
+    set_schema_version(SCHEMA_VERSION)?;
     println!("{} config.toml upgraded: schema v{found} → v{SCHEMA_VERSION}", "✓".green());
     Ok(())
 }

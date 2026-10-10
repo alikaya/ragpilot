@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use super::config::BrainConfig;
 use super::engine::{self, CompileRequest};
+use super::scope::Scope;
 use super::vault;
 
 /// Instruction handed to the compiler model. Deliberately line-prefixed rather
@@ -71,6 +72,9 @@ fn take_miss() -> Option<String> {
 /// Print the opening package. Stdout is the contract: Claude Code injects it,
 /// and a human reading it sees the same thing.
 pub fn cmd_session_start(max_tokens: Option<usize>) -> Result<()> {
+    // Read the hook payload first, whatever happens next: it is the only
+    // place that says which project this session is in.
+    let scope = hook_payload().and_then(|p| p.cwd).map(|d| Scope::for_dir(&d)).unwrap_or_else(Scope::current);
     if super::in_compiler_subprocess() {
         // Handing the brain to the summariser would only make it summarise
         // that, and `take_miss` below would eat the marker on the way past.
@@ -81,6 +85,7 @@ pub fn cmd_session_start(max_tokens: Option<usize>) -> Result<()> {
         eprintln!("ragpilot: no brain yet — run `ragpilot brain init` to set one up.");
         return Ok(());
     }
+    super::ensure_scoped()?;
     let cfg = BrainConfig::load(&super::config_path())?;
     let budget = max_tokens.unwrap_or(cfg.load.max_tokens).max(1);
 
@@ -91,7 +96,7 @@ pub fn cmd_session_start(max_tokens: Option<usize>) -> Result<()> {
              the transcript, or by asking — note it now with `brain_note`, then carry on.\n"
         );
     }
-    print!("{}", vault::load_package(budget)?);
+    print!("{}", vault::load_package(budget, &scope)?);
     Ok(())
 }
 
@@ -104,6 +109,7 @@ pub fn cmd_session_start(max_tokens: Option<usize>) -> Result<()> {
 /// transcript not yet flushed is processed, so the two never duplicate work.
 pub async fn cmd_session_end(
     transcript: Option<PathBuf>,
+    cwd: Option<PathBuf>,
     engine_override: Option<&str>,
 ) -> Result<()> {
     if super::in_compiler_subprocess() {
@@ -117,11 +123,11 @@ pub async fn cmd_session_end(
     // An explicit --transcript means someone asked for the work directly, on
     // the command line or from the worker below, and wants it done here. A
     // path arriving on stdin means we are a hook, and a hook has no time.
-    let (path, from_hook) = match transcript {
-        Some(path) => (path, false),
-        None => match transcript_from_stdin() {
-            Some(path) => (path, true),
-            None => {
+    let (path, cwd, from_hook) = match transcript {
+        Some(path) => (path, cwd, false),
+        None => match hook_payload() {
+            Some(HookPayload { transcript: Some(path), cwd: hook_cwd }) => (path, hook_cwd.or(cwd), true),
+            _ => {
                 eprintln!("ragpilot: no transcript path given — nothing to flush.");
                 return Ok(());
             }
@@ -133,8 +139,10 @@ pub async fn cmd_session_end(
     }
 
     if from_hook {
-        return hand_off(&path, engine_override);
+        return hand_off(&path, cwd.as_deref(), engine_override);
     }
+    super::ensure_scoped()?;
+    let scope = cwd.as_deref().map(Scope::for_dir).unwrap_or_else(Scope::current);
 
     let mut state = SessionState::load();
     let seen = state.processed(&path);
@@ -162,8 +170,8 @@ pub async fn cmd_session_end(
         }
     };
 
-    let written = match vault::append_flush(&digest.summary, &digest.decisions, &digest.open_threads)
-        .and_then(|p| vault::update_threads(&digest.open_threads, &[]).map(|_| p))
+    let written = match vault::append_flush(&digest.summary, &digest.decisions, &digest.open_threads, &scope)
+        .and_then(|p| vault::update_threads(&digest.open_threads, &[], &scope).map(|_| p))
     {
         Ok(p) => p,
         Err(e) => {
@@ -238,7 +246,7 @@ async fn summarise(
 ///
 /// Nobody is watching the worker's output, so it is discarded. A failure still
 /// leaves the miss marker, which the next `session-start` reports.
-fn hand_off(path: &Path, engine_override: Option<&str>) -> Result<()> {
+fn hand_off(path: &Path, cwd: Option<&Path>, engine_override: Option<&str>) -> Result<()> {
     let exe = std::env::current_exe().context("cannot find the ragpilot binary to hand off to")?;
 
     let mut cmd = std::process::Command::new(exe);
@@ -246,6 +254,10 @@ fn hand_off(path: &Path, engine_override: Option<&str>) -> Result<()> {
         .arg("session-end")
         .arg("--transcript")
         .arg(path);
+    // The worker has no payload to read; the project travels with it.
+    if let Some(cwd) = cwd {
+        cmd.arg("--cwd").arg(cwd);
+    }
     if let Some(engine) = engine_override {
         cmd.arg("--engine").arg(engine);
     }
@@ -265,7 +277,14 @@ fn hand_off(path: &Path, engine_override: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-fn transcript_from_stdin() -> Option<PathBuf> {
+struct HookPayload {
+    transcript: Option<PathBuf>,
+    /// The session's working directory — which project it is in.
+    cwd: Option<PathBuf>,
+}
+
+/// The JSON a Claude Code hook receives on stdin.
+fn hook_payload() -> Option<HookPayload> {
     use std::io::{IsTerminal, Read};
 
     // A hook is fed its payload on a pipe. Run by hand in a terminal there is
@@ -277,10 +296,8 @@ fn transcript_from_stdin() -> Option<PathBuf> {
     let mut raw = String::new();
     std::io::stdin().read_to_string(&mut raw).ok()?;
     let payload: serde_json::Value = serde_json::from_str(raw.trim()).ok()?;
-    payload
-        .get("transcript_path")
-        .and_then(|v| v.as_str())
-        .map(PathBuf::from)
+    let path = |key: &str| payload.get(key).and_then(|v| v.as_str()).map(PathBuf::from);
+    Some(HookPayload { transcript: path("transcript_path"), cwd: path("cwd") })
 }
 
 /// Read the transcript from line `skip` onward, flattening it to plain text.

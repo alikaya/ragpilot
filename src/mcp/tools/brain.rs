@@ -6,6 +6,7 @@
 
 use serde_json::json;
 
+use crate::brain::scope::Scope;
 use crate::brain::{self, runtime, vault};
 use crate::mcp::protocol::{McpRequest, McpResponse};
 
@@ -49,7 +50,7 @@ when the user refers to something decided or learned earlier.",
         json!({
             "name": "brain_note",
             "description": "Record one thing worth keeping, the moment it happens. `kind: \"rule\"` stores \
-a correction you were given (with `why`) and loads it every session after.",
+a correction you were given (with `why`) and loads it in every later session of this project; other projects never see it.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -88,19 +89,25 @@ what you finished. You write it; this only stores it.",
 
 /// Dispatch a `brain_*` tool. Called before the project-context check, so it
 /// never depends on a loaded project.
-pub async fn handle(name: &str, req: &McpRequest, args: &serde_json::Value) -> McpResponse {
+///
+/// `scope` is the project the calling session is in: what it reads is that
+/// project's plus the global records, and what it writes is that project's.
+pub async fn handle(name: &str, req: &McpRequest, args: &serde_json::Value, scope: &Scope) -> McpResponse {
+    if let Err(e) = brain::ensure_scoped() {
+        return McpResponse::tool_error(req.id.clone(), format!("{name} error: {e}"));
+    }
     match name {
-        "brain_load"   => load(req, args).await,
+        "brain_load"   => load(req, args, scope).await,
         "brain_search" => search(req, args).await,
-        "brain_note"   => note(req, args).await,
-        "brain_flush"  => flush(req, args).await,
+        "brain_note"   => note(req, args, scope).await,
+        "brain_flush"  => flush(req, args, scope).await,
         other => McpResponse::tool_error(req.id.clone(), format!("Unknown brain tool: {other}")),
     }
 }
 
 // ── brain_load ─────────────────────────────────────────────────────────────
 
-async fn load(req: &McpRequest, args: &serde_json::Value) -> McpResponse {
+async fn load(req: &McpRequest, args: &serde_json::Value, scope: &Scope) -> McpResponse {
     let rt = match runtime::runtime().await {
         Ok(rt) => rt,
         Err(e) => return McpResponse::tool_error(req.id.clone(), e.to_string()),
@@ -113,7 +120,7 @@ async fn load(req: &McpRequest, args: &serde_json::Value) -> McpResponse {
         .unwrap_or(rt.config.load.max_tokens)
         .max(1);
 
-    match vault::load_package(budget) {
+    match vault::load_package(budget, scope) {
         Ok(text) => McpResponse::tool_text(req.id.clone(), text),
         Err(e) => McpResponse::tool_error(req.id.clone(), format!("brain_load error: {e}")),
     }
@@ -208,7 +215,7 @@ fn require_brain(req: &McpRequest) -> Option<McpResponse> {
     )
 }
 
-async fn note(req: &McpRequest, args: &serde_json::Value) -> McpResponse {
+async fn note(req: &McpRequest, args: &serde_json::Value, scope: &Scope) -> McpResponse {
     if let Some(refusal) = require_brain(req) {
         return refusal;
     }
@@ -222,12 +229,12 @@ async fn note(req: &McpRequest, args: &serde_json::Value) -> McpResponse {
     // lives in its own file and is loaded at the start of every session.
     let path = if kind == "rule" {
         let why = args.get("why").and_then(|v| v.as_str());
-        match vault::append_rule(text, why) {
+        match vault::append_rule(text, why, scope) {
             Ok(p) => p,
             Err(e) => return McpResponse::tool_error(req.id.clone(), format!("brain_note error: {e}")),
         }
     } else {
-        match vault::append_note(kind, text) {
+        match vault::append_note(kind, text, scope) {
             Ok(p) => p,
             Err(e) => return McpResponse::tool_error(req.id.clone(), format!("brain_note error: {e}")),
         }
@@ -242,7 +249,7 @@ async fn note(req: &McpRequest, args: &serde_json::Value) -> McpResponse {
 
 // ── brain_flush ────────────────────────────────────────────────────────────
 
-async fn flush(req: &McpRequest, args: &serde_json::Value) -> McpResponse {
+async fn flush(req: &McpRequest, args: &serde_json::Value, scope: &Scope) -> McpResponse {
     if let Some(refusal) = require_brain(req) {
         return refusal;
     }
@@ -254,11 +261,11 @@ async fn flush(req: &McpRequest, args: &serde_json::Value) -> McpResponse {
     let open_threads = string_list(args.get("open_threads"));
     let closed_threads = string_list(args.get("closed_threads"));
 
-    let path = match vault::append_flush(summary, &decisions, &open_threads) {
+    let path = match vault::append_flush(summary, &decisions, &open_threads, scope) {
         Ok(p) => p,
         Err(e) => return McpResponse::tool_error(req.id.clone(), format!("brain_flush error: {e}")),
     };
-    if let Err(e) = vault::update_threads(&open_threads, &closed_threads) {
+    if let Err(e) = vault::update_threads(&open_threads, &closed_threads, scope) {
         return McpResponse::tool_error(req.id.clone(), format!("brain_flush error: {e}"));
     }
 

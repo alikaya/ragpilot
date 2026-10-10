@@ -7,6 +7,7 @@
 use anyhow::{Context, Result};
 use std::path::PathBuf;
 
+use super::scope::{self, Scope};
 use super::{daily_dir, dir, persona_path};
 use crate::tokens;
 
@@ -25,9 +26,33 @@ const PERSONA_BUDGET_SHARE: f64 = 0.4;
 const RULES_BUDGET_SHARE: f64 = 0.3;
 
 /// Corrections the user has given, kept until they are edited out by hand.
+/// These are the global ones; a project keeps its own under `projects/<id>/`.
 pub fn rules_path() -> PathBuf { dir().join("rules.md") }
 /// Work that is open across days, rather than only in the last session.
 pub fn threads_path() -> PathBuf { dir().join("threads.md") }
+
+pub fn rules_path_for(scope: &Scope) -> PathBuf { scope.dir().join("rules.md") }
+pub fn threads_path_for(scope: &Scope) -> PathBuf { scope.dir().join("threads.md") }
+
+/// Run a vault write under an exclusive lock.
+///
+/// Every Claude and Codex session runs its own MCP server, and hooks, the
+/// compiler and the dashboard are processes of their own: there is no single
+/// writer unless the code makes one. Read-modify-write sequences such as
+/// `update_threads` would otherwise let one session overwrite another's
+/// change. The lock is released when the file handle drops — on return, on
+/// error, and when a process dies holding it.
+pub(crate) fn locked<T>(write: impl FnOnce() -> Result<T>) -> Result<T> {
+    std::fs::create_dir_all(dir())?;
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir().join(".lock"))
+        .context("Cannot open the brain lock")?;
+    lock.lock().context("Cannot take the brain lock")?;
+    write()
+}
 
 const ACTIVE_HEADING: &str = "## Active";
 const CLOSED_HEADING: &str = "## Closed";
@@ -68,6 +93,10 @@ pub fn daily_path(date: &str) -> PathBuf {
 
 /// Append to today's daily, creating it with its date heading if needed.
 fn append_today(body: &str) -> Result<PathBuf> {
+    locked(|| append_today_unlocked(body))
+}
+
+fn append_today_unlocked(body: &str) -> Result<PathBuf> {
     use std::io::Write;
 
     let date = today();
@@ -90,16 +119,21 @@ fn append_today(body: &str) -> Result<PathBuf> {
 
 /// One timestamped line. `kind` is free-form but conventionally one of
 /// `note`, `decision`, `task`, `receipt`.
-pub fn append_note(kind: &str, text: &str) -> Result<PathBuf> {
+pub fn append_note(kind: &str, text: &str, scope: &Scope) -> Result<PathBuf> {
     let line = text.trim().replace('\n', " ");
-    append_today(&format!("- {} [{kind}] {line}\n", now_hhmm()))
+    append_today(&format!("- {} [{kind}] {line} {}\n", now_hhmm(), scope.tag()))
 }
 
 /// Record a correction as a standing rule. Appended, never rewritten, and
 /// skipped when the same rule is already there — an agent told the same thing
 /// twice should not produce two rules.
-pub fn append_rule(rule: &str, reason: Option<&str>) -> Result<PathBuf> {
-    let path = rules_path();
+pub fn append_rule(rule: &str, reason: Option<&str>, scope: &Scope) -> Result<PathBuf> {
+    locked(|| append_rule_unlocked(rule, reason, scope))
+}
+
+fn append_rule_unlocked(rule: &str, reason: Option<&str>, scope: &Scope) -> Result<PathBuf> {
+    let path = rules_path_for(scope);
+    std::fs::create_dir_all(scope.dir())?;
     let mut text = std::fs::read_to_string(&path)
         .unwrap_or_else(|_| rules_template(&today()));
 
@@ -126,8 +160,13 @@ pub fn append_rule(rule: &str, reason: Option<&str>) -> Result<PathBuf> {
 /// Open work survives until it is closed, rather than only until the next
 /// session writes a different list — a thread nobody mentioned for three days
 /// is exactly the one worth being reminded of.
-pub fn update_threads(open: &[String], closed: &[String]) -> Result<PathBuf> {
-    let path = threads_path();
+pub fn update_threads(open: &[String], closed: &[String], scope: &Scope) -> Result<PathBuf> {
+    locked(|| update_threads_unlocked(open, closed, scope))
+}
+
+fn update_threads_unlocked(open: &[String], closed: &[String], scope: &Scope) -> Result<PathBuf> {
+    let path = threads_path_for(scope);
+    std::fs::create_dir_all(scope.dir())?;
     let text = std::fs::read_to_string(&path).unwrap_or_else(|_| threads_template(&today()));
     let (mut active, mut done) = split_threads(&text);
     let today = today();
@@ -245,6 +284,9 @@ fn similar(a: &str, b: &str) -> bool {
 pub fn threads_from_dailies() -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for (_, text) in recent_dailies(RECENT_DAYS) {
+        // Only what is visible globally: seeding must not hand one project's
+        // threads, or untagged legacy ones, to every session.
+        let text = scope::visible_part(&text, &Scope::Global);
         for body in section_bodies(&text, OPEN_THREADS_HEADING) {
             for line in body.lines() {
                 let line = line.trim();
@@ -261,19 +303,20 @@ pub fn threads_from_dailies() -> Vec<String> {
     out
 }
 
-/// Active threads, as the loader wants them.
-pub fn active_threads() -> Vec<String> {
-    std::fs::read_to_string(threads_path())
+/// Active threads of one scope, as the loader wants them.
+pub fn active_threads(scope: &Scope) -> Vec<String> {
+    std::fs::read_to_string(threads_path_for(scope))
         .map(|t| split_threads(&t).0)
         .unwrap_or_default()
 }
 
 /// A session block. The headings are always written — an empty section is a
 /// dash, never a missing heading — because `brain_load` reads them back.
-pub fn append_flush(summary: &str, decisions: &[String], open_threads: &[String]) -> Result<PathBuf> {
+pub fn append_flush(summary: &str, decisions: &[String], open_threads: &[String], scope: &Scope) -> Result<PathBuf> {
     let block = format!(
-        "\n## Session {}\n\n{}\n\n{DECISIONS_HEADING}\n\n{}\n\n{OPEN_THREADS_HEADING}\n\n{}\n",
+        "\n## Session {} {}\n\n{}\n\n{DECISIONS_HEADING}\n\n{}\n\n{OPEN_THREADS_HEADING}\n\n{}\n",
         now_hhmm(),
+        scope.tag(),
         summary.trim(),
         bullets(decisions),
         bullets(open_threads),
@@ -299,20 +342,37 @@ fn bullets(items: &[String]) -> String {
 /// The result is **never** larger than `max_tokens`. Sections are added in
 /// priority order and the one that does not fit is trimmed, not dropped
 /// silently — a truncated section says so.
-pub fn load_package(max_tokens: usize) -> Result<String> {
+pub fn load_package(max_tokens: usize, scope: &Scope) -> Result<String> {
     let persona = std::fs::read_to_string(persona_path()).unwrap_or_default();
-    let rules = std::fs::read_to_string(rules_path()).unwrap_or_default();
-    let dailies = recent_dailies(RECENT_DAYS);
+    // The project's own rules first: they are the ones written for this work,
+    // and if the budget cuts, it cuts the general ones.
+    let mut rules = String::new();
+    if *scope != Scope::Global {
+        rules.push_str(&std::fs::read_to_string(rules_path_for(scope)).unwrap_or_default());
+        rules.push('\n');
+    }
+    rules.push_str(&std::fs::read_to_string(rules_path()).unwrap_or_default());
+    // Only this scope's part of each day: another project's sessions and
+    // notes, and untagged ones from before scopes existed, are left out.
+    let dailies: Vec<(String, String)> = recent_dailies(RECENT_DAYS)
+        .into_iter()
+        .map(|(date, text)| (date, scope::visible_part(&text, scope)))
+        .collect();
 
     // Threads first from the standing list; a vault that predates it falls back
     // to the last session's block so nothing is lost on upgrade.
     // Newest first. `update_threads` appends, so the file runs oldest to
     // newest — and when the list outgrows the budget, whatever comes first is
     // what the session sees.
-    let threads = match active_threads() {
+    let mut items: Vec<String> = Vec::new();
+    if *scope != Scope::Global {
+        items.extend(active_threads(scope).into_iter().rev());
+    }
+    items.extend(active_threads(&Scope::Global).into_iter().rev());
+    let threads = match items {
         items if !items.is_empty() => Some((
             "still open, newest first".to_string(),
-            items.iter().rev().map(|i| format!("- {i}")).collect::<Vec<_>>().join("\n"),
+            items.iter().map(|i| format!("- {i}")).collect::<Vec<_>>().join("\n"),
         )),
         _ => latest_section(&dailies, OPEN_THREADS_HEADING).map(|(d, b)| (format!("from {d}"), b)),
     };
@@ -504,7 +564,7 @@ fn recent_decisions(dailies: &[(String, String)]) -> Vec<String> {
 /// Reduce a raw log line to its content: drop the bullet, the `HH:MM` stamp and
 /// the `[kind]` marker. The surrounding section already says what these are.
 fn strip_bullet(line: &str) -> String {
-    let mut rest = line.trim().trim_start_matches("- ").trim();
+    let mut rest = scope::untagged(line.trim()).trim_start_matches("- ").trim();
 
     if let Some((head, tail)) = rest.split_once(' ') {
         let is_time = head.len() == 5

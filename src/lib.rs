@@ -109,7 +109,8 @@ async fn dispatch(observer: Option<Arc<dyn ToolObserver>>) -> anyhow::Result<()>
                 }
                 Some("session-end") => {
                     let transcript = flag_value(&args, "--transcript").map(std::path::PathBuf::from);
-                    brain::session::cmd_session_end(transcript, engine.as_deref()).await
+                    let cwd = flag_value(&args, "--cwd").map(std::path::PathBuf::from);
+                    brain::session::cmd_session_end(transcript, cwd, engine.as_deref()).await
                 }
                 Some("hooks") => {
                     let root = std::env::current_dir()?;

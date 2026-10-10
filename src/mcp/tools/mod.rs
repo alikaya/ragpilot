@@ -186,7 +186,11 @@ async fn handle_tools_call(req: &McpRequest, ctx: Option<&Arc<McpContext>>) -> M
     // The brain belongs to the machine, not to a project, so its tools answer
     // in an unregistered folder too — that is the whole point of having one.
     if brain::TOOL_NAMES.contains(&normalized.as_str()) {
-        return brain::handle(&normalized, req, args).await;
+        // The session's project decides what the brain shows and where it
+        // writes. Without a loaded project, the server's working directory.
+        let root = ctx.map(|c| c.root.clone()).or_else(|| std::env::current_dir().ok());
+        let scope = root.as_deref().map(crate::brain::scope::Scope::for_dir).unwrap_or(crate::brain::scope::Scope::Global);
+        return brain::handle(&normalized, req, args, &scope).await;
     }
 
     let ctx = match ctx {
