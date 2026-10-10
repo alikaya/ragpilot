@@ -24,7 +24,7 @@ All notable changes to **ragpilot** are documented here. The format is based on
   before v2 are shown to no session.
 - **Rules come first in the opening package.** They were capped at 30% of a
   4000-token package — about nine rules, with the rest cut silently. They may
-  now take up to 60% of a 6000-token package, ahead of threads and decisions
+  now take up to 60% of a 9000-token package, ahead of threads and decisions
   (which keep at least 20%); a rule is never cut away from its reason, and the
   package says how many rules it could not fit. A vault still on the old
   default budget is moved to the new one; a budget set by hand is kept.

@@ -73,7 +73,7 @@ fn default_model() -> String { "haiku".to_string() }
 fn default_daily_budget() -> usize { 200_000 }
 fn default_schedule() -> String { "18:00".to_string() }
 fn default_gemini_model() -> String { "gemini-2.5-flash".to_string() }
-fn default_load_tokens() -> usize { 6_000 }
+fn default_load_tokens() -> usize { 9_000 }
 
 impl Default for BrainSection {
     fn default() -> Self { Self { schema_version: SCHEMA_VERSION } }
@@ -134,7 +134,7 @@ schedule = "18:00"           # local time; empty = manual only
   model = "gemini-2.5-flash"
 
 [load]
-max_tokens = 6000            # budget for the brain_load opening package
+max_tokens = 9000            # budget for the brain_load opening package
 
 [flush]
 model_override = ""          # empty = use compiler.model
@@ -156,7 +156,7 @@ mod tests {
         assert_eq!(cfg.compiler.engine, "claude-cli");
         assert_eq!(cfg.compiler.model, "haiku");
         assert_eq!(cfg.compiler.daily_token_budget, 200_000);
-        assert_eq!(cfg.load.max_tokens, 6_000);
+        assert_eq!(cfg.load.max_tokens, 9_000);
         assert_eq!(cfg.compiler.gemini.model, "gemini-2.5-flash");
         // No API key anywhere in the file.
         assert!(!text.to_lowercase().contains("api_key ="));
@@ -166,7 +166,7 @@ mod tests {
     fn missing_sections_fall_back_to_defaults() {
         let cfg: BrainConfig = toml::from_str("[brain]\nschema_version = 1\n").unwrap();
         assert_eq!(cfg.compiler.engine, "claude-cli");
-        assert_eq!(cfg.load.max_tokens, 6_000);
+        assert_eq!(cfg.load.max_tokens, 9_000);
     }
 
     #[test]
