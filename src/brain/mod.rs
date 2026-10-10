@@ -290,6 +290,16 @@ pub fn ensure_scoped() -> Result<()> {
                 std::fs::write(&gitignore, format!("{}\n.lock\n", text.trim_end()))?;
             }
         }
+        // The opening package grew from 4000 to 6000 tokens so rules fit;
+        // a budget the user set themselves is left alone.
+        let cfg_text = std::fs::read_to_string(config_path())?;
+        if cfg_text.lines().any(|l| l.trim_start().starts_with("max_tokens = 4000")) {
+            let updated: Vec<String> = cfg_text
+                .lines()
+                .map(|l| if l.trim_start().starts_with("max_tokens = 4000") { l.replacen("4000", "6000", 1) } else { l.to_string() })
+                .collect();
+            std::fs::write(config_path(), updated.join("\n") + "\n")?;
+        }
         set_schema_version(2)
     })
 }

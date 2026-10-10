@@ -20,10 +20,12 @@ pub const OPEN_THREADS_HEADING: &str = "### Open threads";
 /// How far back `brain_load` looks for decisions.
 const RECENT_DAYS: usize = 7;
 /// Share of the load budget the persona may take before it is trimmed.
-const PERSONA_BUDGET_SHARE: f64 = 0.4;
-/// Share reserved for rules. They are instructions, not background — trimming
-/// them away silently is how the same correction gets made twice.
-const RULES_BUDGET_SHARE: f64 = 0.3;
+const PERSONA_BUDGET_SHARE: f64 = 0.2;
+/// Most of the budget rules may take. They are instructions, not background —
+/// trimming them away is how the same correction gets made twice — so they
+/// come before threads and decisions, which still keep at least the share
+/// persona and rules leave between them.
+const RULES_BUDGET_SHARE: f64 = 0.6;
 
 /// Corrections the user has given, kept until they are edited out by hand.
 /// These are the global ones; a project keeps its own under `projects/<id>/`.
@@ -413,7 +415,7 @@ fn assemble(
             let header = "## Rules\n\n".to_string();
             let budget = ((max_tokens as f64 * RULES_BUDGET_SHARE) as usize)
                 .min(max_tokens.saturating_sub(spent + tokens::estimate(&header)));
-            let body = fit(&body, budget);
+            let body = fit_entries(&body, budget, "rules");
             if !body.is_empty() {
                 spent += tokens::estimate(&header) + tokens::estimate(&body);
                 out.push_str(&header);
@@ -606,6 +608,39 @@ fn fit_items(text: &str, budget: usize, what: &str) -> String {
         return String::new();
     }
     format!("{body}\n… {} {what} not shown — brain_search finds them", lines.len() - kept)
+}
+
+/// Like [`fit_items`] for rules, whose entries span two lines (`rule` and
+/// `why`): keeps whole entries, so a rule never loses its reason.
+fn fit_entries(text: &str, budget: usize, what: &str) -> String {
+    if budget == 0 || tokens::estimate(text) <= budget {
+        return fit(text, budget);
+    }
+    let mut entries: Vec<String> = Vec::new();
+    for line in text.lines() {
+        match entries.last_mut() {
+            Some(last) if !line.trim_start().starts_with("- **rule:**") => {
+                last.push('\n');
+                last.push_str(line);
+            }
+            _ => entries.push(line.to_string()),
+        }
+    }
+    let note = |left: usize| format!("\n… {left} more {what} not shown");
+    let mut body = String::new();
+    let mut kept = 0;
+    for (i, e) in entries.iter().enumerate() {
+        let candidate = if body.is_empty() { e.clone() } else { format!("{body}\n{e}") };
+        if tokens::estimate(&candidate) + tokens::estimate(&note(entries.len() - i - 1)) > budget {
+            break;
+        }
+        body = candidate;
+        kept = i + 1;
+    }
+    if kept == 0 {
+        return String::new();
+    }
+    format!("{body}{}", note(entries.len() - kept))
 }
 
 fn fit(text: &str, budget: usize) -> String {
@@ -802,6 +837,30 @@ Wrote the paths module.
         assert!(out.contains("decision 0"), "first decision missing");
         assert!(out.contains("older open threads not shown"), "the cut is not reported");
         assert!(tokens::estimate(&out) <= 4000);
+    }
+
+    #[test]
+    fn rules_that_fit_in_the_budget_all_load_and_leave_room_for_the_rest() {
+        // ~30 long rules, like xrm24's after triage: about 3k tokens.
+        let rules = (0..30)
+            .map(|i| format!("- **rule:** rule number {i} {}\n  **why:** because {i} {}", "x ".repeat(30), "y ".repeat(20)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let threads = ("still open, newest first".to_string(), "- the newest thread".to_string());
+        let decisions = vec!["- [2026-10-11] the latest decision".to_string()];
+        let out = assemble("# Pilot", &rules, Some(&threads), &decisions, 6000);
+
+        assert_eq!(out.matches("- **rule:**").count(), 30, "a rule was dropped");
+        assert_eq!(out.matches("**why:**").count(), 30, "a rule lost its reason");
+        assert!(out.contains("the newest thread") && out.contains("the latest decision"));
+        assert!(tokens::estimate(&out) <= 6000);
+
+        // When they do not fit, whole rules are cut and the cut is counted.
+        let out = assemble("# Pilot", &rules, Some(&threads), &decisions, 2000);
+        let shown = out.matches("- **rule:**").count();
+        assert!(shown < 30 && shown > 0);
+        assert_eq!(out.matches("**why:**").count(), shown, "a rule was cut from its reason");
+        assert!(out.contains(&format!("{} more rules not shown", 30 - shown)), "the cut is not reported");
     }
 
     #[test]
