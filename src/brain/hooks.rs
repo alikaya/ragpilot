@@ -30,11 +30,14 @@ not tied to this repository.
   `kind: \"decision\"`. Do not wait for the end of the session.
 - When you are **corrected** — \"do not do it that way\", \"I want it like this\" —
   call `brain_note` with `kind: \"rule\"` and a `why`. Rules load at the start of
-  every session, so the same correction never has to be made twice.
+  every session of this project — on a feature branch, of that branch only — so
+  the same correction never has to be made twice. Add `always: true` for safety
+  rules. Facts and designs are notes, not rules.
+- Open work is this project's **task queue** (`brain_task`). `start` a task before
+  working on it so other sessions see it is taken; close it by id when done.
 - **Before the session ends**, call `brain_flush` with a summary, the decisions
-  made, what is still open, and anything you **finished** in `closed_threads`.
-  Open work is carried across sessions until you close it, so close what is done
-  or it will follow you around.
+  made, what is still open, and the ids you **finished** in `closed_threads`.
+  An open task follows every session until it is closed, so close what is done.
 - If you notice a **previous session closed without a flush**, reconstruct what
   you can from the transcript or the repository, note it, and carry on — a gap
   in the log is worth filling late.
@@ -207,7 +210,7 @@ mod tests {
 
     #[test]
     fn the_convention_states_the_same_contract_as_the_hooks() {
-        for tool in ["brain_load", "brain_note", "brain_flush", "brain_search"] {
+        for tool in ["brain_load", "brain_note", "brain_flush", "brain_search", "brain_task"] {
             assert!(CONVENTION.contains(tool), "{tool} missing from the convention");
         }
     }

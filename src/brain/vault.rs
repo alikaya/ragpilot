@@ -309,67 +309,10 @@ fn append_rule_unlocked(rule: &str, reason: Option<&str>, at: &Where, target: Ru
 /// session writes a different list — a thread nobody mentioned for three days
 /// is exactly the one worth being reminded of.
 pub fn update_threads(open: &[String], closed: &[String], scope: &Scope) -> Result<PathBuf> {
-    locked(|| update_threads_unlocked(open, closed, scope))
+    super::tasks::apply(scope, open, closed).map(|(path, _)| path)
 }
 
-fn update_threads_unlocked(open: &[String], closed: &[String], scope: &Scope) -> Result<PathBuf> {
-    let path = threads_path_for(scope);
-    std::fs::create_dir_all(scope.dir())?;
-    let text = std::fs::read_to_string(&path).unwrap_or_else(|_| threads_template(&today()));
-    let (mut active, mut done) = split_threads(&text);
-    let today = today();
-
-    for item in closed {
-        let item = strip_opened(item);
-        let item = item.trim();
-        if item.is_empty() {
-            continue;
-        }
-        // Closing something matches loosely: the agent rarely quotes its own
-        // earlier wording exactly.
-        let hit = active.iter().position(|a| similar(a, item));
-        let line = match hit {
-            Some(i) => active.remove(i),
-            None => item.to_string(),
-        };
-        let line = strip_opened(&line);
-        if !done.iter().any(|d| similar(d, &line)) {
-            done.push(format!("{line} (closed {today})"));
-        }
-    }
-
-    for item in open {
-        // Strip before comparing *and* before stamping, so a thread that came
-        // back through the loop is recognised rather than stamped twice.
-        let item = strip_opened(item);
-        let item = item.trim();
-        if item.is_empty() || active.iter().any(|a| similar(a, item)) {
-            continue;
-        }
-        active.push(format!("{item} (opened {today})"));
-    }
-
-    let out = format!(
-        "---\ntitle: Threads\nupdated: {today}\n---\n\n# Threads\n\n\
-         Work that is still open, carried across sessions until it is closed.\n\
-         `brain_flush` adds and closes items here.\n\n\
-         {ACTIVE_HEADING}\n\n{}\n\n{CLOSED_HEADING}\n\n{}\n",
-        render_threads(&active),
-        render_threads(&done),
-    );
-    std::fs::write(&path, out).with_context(|| format!("Cannot write {}", path.display()))?;
-    Ok(path)
-}
-
-fn render_threads(items: &[String]) -> String {
-    if items.is_empty() {
-        "—".to_string()
-    } else {
-        items.iter().map(|i| format!("- {i}")).collect::<Vec<_>>().join("\n")
-    }
-}
-
-fn split_threads(text: &str) -> (Vec<String>, Vec<String>) {
+pub(crate) fn split_threads(text: &str) -> (Vec<String>, Vec<String>) {
     let body = |heading: &str| -> Vec<String> {
         last_section_body(text, heading)
             .map(|b| {
@@ -391,7 +334,7 @@ fn split_threads(text: &str) -> (Vec<String>, Vec<String>) {
 /// incoming item may already carry one, sometimes several, and may have
 /// punctuation after it. Anything that keeps a stamp in the text is a thread
 /// that will never match its own earlier self again.
-fn strip_opened(line: &str) -> String {
+pub(crate) fn strip_opened(line: &str) -> String {
     let mut out = line.to_string();
     loop {
         let Some(start) = ["(opened ", "(closed "]
@@ -451,11 +394,12 @@ pub fn threads_from_dailies() -> Vec<String> {
     out
 }
 
-/// Active threads of one scope, as the loader wants them.
+/// Open tasks of one scope, as plain text.
 pub fn active_threads(scope: &Scope) -> Vec<String> {
-    std::fs::read_to_string(threads_path_for(scope))
-        .map(|t| split_threads(&t).0)
-        .unwrap_or_default()
+    super::tasks::all(scope).into_iter()
+        .filter(|t| t.status != super::tasks::Status::Closed)
+        .map(|t| t.text)
+        .collect()
 }
 
 /// A session block. The headings are always written — an empty section is a
@@ -510,12 +454,12 @@ pub fn load_package(max_tokens: usize, at: &Where) -> Result<String> {
     // what the session sees.
     let mut items: Vec<String> = Vec::new();
     if *scope != Scope::Global {
-        items.extend(active_threads(scope).into_iter().rev());
+        items.extend(super::tasks::open_lines(scope));
     }
-    items.extend(active_threads(&Scope::Global).into_iter().rev());
+    items.extend(super::tasks::open_lines(&Scope::Global));
     let threads = match items {
         items if !items.is_empty() => Some((
-            "still open, newest first".to_string(),
+            "taken first, then newest — close by id".to_string(),
             items.iter().map(|i| format!("- {i}")).collect::<Vec<_>>().join("\n"),
         )),
         _ => latest_section(&dailies, OPEN_THREADS_HEADING).map(|(d, b)| (format!("from {d}"), b)),
@@ -583,13 +527,13 @@ fn assemble(
     }
 
     if let Some((source, threads)) = threads {
-        let header = format!("## Open threads ({source})\n\n");
+        let header = format!("## Open tasks ({source})\n\n");
         let left = max_tokens.saturating_sub(spent + tokens::estimate(&header));
         // Threads used to take everything left, and a long list pushed recent
         // decisions out of the package entirely. When there are decisions to
         // carry, threads get half; whatever they do not use goes on below.
         let budget = if decisions.is_empty() { left } else { left / 2 };
-        let body = fit_items(threads, budget, "older open threads");
+        let body = fit_items(threads, budget, "older open tasks");
         if !body.is_empty() {
             spent += tokens::estimate(&header) + tokens::estimate(&body);
             out.push_str(&header);
@@ -971,7 +915,7 @@ Wrote the paths module.
         assert!(out.contains("Pilot"), "persona missing");
         assert!(out.contains("## Rules"), "rules missing");
         assert!(out.contains("answer first"), "rule text missing");
-        assert!(out.contains("Open threads (from 2026-08-27)"), "open threads missing");
+        assert!(out.contains("Open tasks (from 2026-08-27)"), "open tasks missing");
         assert!(out.contains("Recent decisions"), "decisions missing");
         assert!(out.contains("--keep"), "thread content missing");
         assert!(out.contains("markdown stays the source of truth"), "decision content missing");
@@ -993,7 +937,7 @@ Wrote the paths module.
         assert!(!out.contains("thread opened on day 0\n"), "the oldest thread should be the one cut");
         assert!(out.contains("## Recent decisions"), "threads crowded decisions out");
         assert!(out.contains("decision 0"), "first decision missing");
-        assert!(out.contains("older open threads not shown"), "the cut is not reported");
+        assert!(out.contains("older open tasks not shown"), "the cut is not reported");
         assert!(tokens::estimate(&out) <= 4000);
     }
 

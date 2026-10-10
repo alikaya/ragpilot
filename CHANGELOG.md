@@ -41,6 +41,13 @@ All notable changes to **ragpilot** are documented here. The format is based on
   whatever the topic — safety rules above all. Always-rules load ahead of every
   other rule, so when the budget cuts, it cuts topic rules. The tool description
   now also says what a rule is not: facts and designs are notes or decisions.
+- **A task queue replaces the thread list.** Open work is numbered per project
+  (`T-0042`) in `tasks.md`, waiting `[ ]`, taken `[~]` (with the session that took
+  it) or closed `[x]`. `brain_flush` returns the ids it opened and closes by id;
+  a new `brain_task` tool lists, adds, takes, closes and reopens. Matching is now
+  exact: the old containment match treated "kilitli 1" as a duplicate of
+  "kilitli 10" and silently dropped it. A scope still on `threads.md` is read
+  from it and numbered in the order the threads were opened.
 
 ### Fixed
 - **The session-opening package showed the oldest open threads and no recent

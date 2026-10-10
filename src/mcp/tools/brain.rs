@@ -7,11 +7,11 @@
 use serde_json::json;
 
 use crate::brain::scope::{Scope, Where};
-use crate::brain::{self, runtime, vault};
+use crate::brain::{self, runtime, tasks, vault};
 use crate::mcp::protocol::{McpRequest, McpResponse};
 
 /// Every tool name handled here.
-pub const TOOL_NAMES: &[&str] = &["brain_load", "brain_search", "brain_note", "brain_flush"];
+pub const TOOL_NAMES: &[&str] = &["brain_load", "brain_search", "brain_note", "brain_flush", "brain_task"];
 
 pub fn tool_definitions() -> Vec<serde_json::Value> {
     vec![
@@ -89,9 +89,22 @@ what you finished. You write it; this only stores it.",
                     "summary":      { "type": "string", "description": "What happened" },
                     "decisions":    { "type": "array", "items": { "type": "string" }, "description": "Decisions" },
                     "open_threads": { "type": "array", "items": { "type": "string" }, "description": "Still half-done; kept until closed" },
-                    "closed_threads": { "type": "array", "items": { "type": "string" }, "description": "Threads now finished" }
+                    "closed_threads": { "type": "array", "items": { "type": "string" }, "description": "Finished tasks, by id (T-0042)" }
                 },
                 "required": ["summary"]
+            }
+        }),
+        json!({
+            "name": "brain_task",
+            "description": "This project's task queue. list: open tasks. add: a new one. start: take it (other sessions see it). close / reopen: by id.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["list", "add", "start", "close", "reopen"] },
+                    "id":     { "type": "string", "description": "T-0042 (start, close, reopen)" },
+                    "text":   { "type": "string", "description": "What is to be done (add)" }
+                },
+                "required": ["action"]
             }
         }),
     ]
@@ -111,6 +124,7 @@ pub async fn handle(name: &str, req: &McpRequest, args: &serde_json::Value, at: 
         "brain_search" => search(req, args).await,
         "brain_note"   => note(req, args, at).await,
         "brain_flush"  => flush(req, args, &at.scope).await,
+        "brain_task"   => task(req, args, &at.scope),
         other => McpResponse::tool_error(req.id.clone(), format!("Unknown brain tool: {other}")),
     }
 }
@@ -282,21 +296,74 @@ async fn flush(req: &McpRequest, args: &serde_json::Value, scope: &Scope) -> Mcp
         Ok(p) => p,
         Err(e) => return McpResponse::tool_error(req.id.clone(), format!("brain_flush error: {e}")),
     };
-    if let Err(e) = vault::update_threads(&open_threads, &closed_threads, scope) {
-        return McpResponse::tool_error(req.id.clone(), format!("brain_flush error: {e}"));
+    let applied = match tasks::apply(scope, &open_threads, &closed_threads) {
+        Ok((_, a)) => a,
+        Err(e) => return McpResponse::tool_error(req.id.clone(), format!("brain_flush error: {e}")),
+    };
+
+    // The ids go back to the agent: they are what it closes tasks by.
+    let labels = |v: &[tasks::Task]| v.iter().map(|t| t.label()).collect::<Vec<_>>().join(", ");
+    let mut report = format!("{} decision(s)", decisions.len());
+    if !applied.opened.is_empty() {
+        report.push_str(&format!("; opened {}", labels(&applied.opened)));
+    }
+    if !applied.closed.is_empty() {
+        report.push_str(&format!("; closed {}", labels(&applied.closed)));
+    }
+    if !applied.unmatched.is_empty() {
+        report.push_str(&format!("; no open task matched: {}", applied.unmatched.join(" | ")));
     }
 
     let indexed = reindex(&path).await;
-    McpResponse::tool_text(
-        req.id.clone(),
-        format!(
-            "Session written to {} ({} decision(s), {} open, {} closed){indexed}",
-            relative(&path),
-            decisions.len(),
-            open_threads.len(),
-            closed_threads.len()
-        ),
-    )
+    McpResponse::tool_text(req.id.clone(), format!("Session written to {} ({report}){indexed}", relative(&path)))
+}
+
+// ── brain_task ─────────────────────────────────────────────────────────────
+
+fn task(req: &McpRequest, args: &serde_json::Value, scope: &Scope) -> McpResponse {
+    if let Some(refusal) = require_brain(req) {
+        return refusal;
+    }
+    let fail = |e: anyhow::Error| McpResponse::tool_error(req.id.clone(), format!("brain_task error: {e}"));
+    let id = || {
+        args.get("id").and_then(|v| v.as_str())
+            .and_then(|s| s.trim().trim_start_matches(['T', 't']).trim_start_matches('-').parse::<u32>().ok())
+            .ok_or_else(|| anyhow::anyhow!("Missing or bad 'id' (expected T-0042)"))
+    };
+    // Each session runs its own MCP server, so its process names the session.
+    let who = format!("pid{}", std::process::id());
+
+    let text = match args.get("action").and_then(|v| v.as_str()).unwrap_or("list") {
+        "list" => {
+            let open: Vec<String> = tasks::open_lines(scope);
+            if open.is_empty() { "No open tasks in this project.".to_string() } else { open.join("\n") }
+        }
+        "add" => {
+            let Some(text) = args.get("text").and_then(|v| v.as_str()).filter(|t| !t.trim().is_empty()) else {
+                return fail(anyhow::anyhow!("Missing 'text'"));
+            };
+            match tasks::apply(scope, &[text.to_string()], &[]) {
+                Ok((_, a)) => match a.opened.first() {
+                    Some(t) => format!("Opened {}", t.label()),
+                    None => "Already open — not added twice.".to_string(),
+                },
+                Err(e) => return fail(e),
+            }
+        }
+        action @ ("start" | "close" | "reopen") => {
+            let status = match action {
+                "start" => tasks::Status::InProgress,
+                "close" => tasks::Status::Closed,
+                _ => tasks::Status::Waiting,
+            };
+            match id().and_then(|id| tasks::set(scope, id, status, &who)) {
+                Ok(t) => format!("{} {} ({})", t.label(), t.text, t.stamp),
+                Err(e) => return fail(e),
+            }
+        }
+        other => return fail(anyhow::anyhow!("Unknown action '{other}' (list, add, start, close, reopen)")),
+    };
+    McpResponse::tool_text(req.id.clone(), text)
 }
 
 fn string_list(value: Option<&serde_json::Value>) -> Vec<String> {

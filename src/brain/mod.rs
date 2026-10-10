@@ -31,6 +31,7 @@ pub mod import;
 pub mod runtime;
 pub mod schedule;
 pub mod scope;
+pub mod tasks;
 pub mod session;
 pub mod vault;
 
