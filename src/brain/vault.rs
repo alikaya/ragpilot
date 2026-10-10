@@ -7,7 +7,7 @@
 use anyhow::{Context, Result};
 use std::path::PathBuf;
 
-use super::scope::{self, Scope};
+use super::scope::{self, BranchState, Scope, Where};
 use super::{daily_dir, dir, persona_path};
 use crate::tokens;
 
@@ -71,6 +71,132 @@ pub fn rules_template(today: &str) -> String {
     )
 }
 
+pub fn branch_rules_template(branch: &str, base: Option<&str>, today: &str) -> String {
+    let base = base.map(|b| format!("base: {b}\n")).unwrap_or_default();
+    format!(
+        "---\ntitle: Branch rules\nbranch: {branch}\n{base}updated: {today}\n---\n\n\
+         # Rules for branch `{branch}`\n\n\
+         Loaded only while this branch is checked out. When it is merged or\n\
+         deleted, the next session asks whether they should hold for the whole\n\
+         project or be dropped.\n"
+    )
+}
+
+/// A header field of a branch-rules file (`branch`, `base`).
+fn header_field(text: &str, key: &str) -> Option<String> {
+    let prefix = format!("{key}: ");
+    text.lines().take(8).find_map(|l| l.strip_prefix(prefix.as_str())).map(|b| b.trim().to_string())
+}
+
+/// Rule entries of a rules file: the `- **rule…**` line and the lines under it.
+pub fn rule_entries(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut inside = false;
+    for line in text.lines() {
+        if line.trim_start().starts_with("- **rule") {
+            out.push(line.trim_end().to_string());
+            inside = true;
+        } else if inside && line.starts_with("  ") && !line.trim().is_empty() {
+            let last = out.last_mut().unwrap();
+            last.push('\n');
+            last.push_str(line.trim_end());
+        } else {
+            inside = false;
+        }
+    }
+    out
+}
+
+fn is_always(entry: &str) -> bool {
+    entry.trim_start().starts_with("- **rule (always):**")
+}
+
+/// A session's rules in load order: every always-rule first — branch, then
+/// project, then global — and the topic rules after them in the same order.
+/// When the budget cuts, it cuts topic rules, and the most general first.
+fn rules_for(at: &Where) -> String {
+    let mut files: Vec<PathBuf> = Vec::new();
+    if let Some(b) = &at.branch {
+        files.push(at.branch_dir(b).join("rules.md"));
+    }
+    if at.scope != Scope::Global {
+        files.push(rules_path_for(&at.scope));
+    }
+    files.push(rules_path());
+    let entries: Vec<String> = files.iter()
+        .flat_map(|f| rule_entries(&std::fs::read_to_string(f).unwrap_or_default()))
+        .collect();
+    let (always, topic): (Vec<_>, Vec<_>) = entries.into_iter().partition(|e| is_always(e));
+    always.into_iter().chain(topic).collect::<Vec<_>>().join("\n")
+}
+
+/// Rules of branches that are merged or gone, waiting for someone to decide
+/// whether they hold for the whole project. Other active branches' rules are
+/// not shown at all.
+pub fn pending_branch_rules(at: &Where) -> Vec<(String, BranchState, Vec<String>)> {
+    let (Scope::Project(_), Some(root)) = (&at.scope, &at.root) else { return Vec::new() };
+    let Ok(dirs) = std::fs::read_dir(at.scope.dir().join("branches")) else { return Vec::new() };
+    let mut out = Vec::new();
+    for d in dirs.flatten() {
+        let text = std::fs::read_to_string(d.path().join("rules.md")).unwrap_or_default();
+        let Some(branch) = header_field(&text, "branch") else { continue };
+        if at.branch.as_deref() == Some(branch.as_str()) {
+            continue;
+        }
+        let state = scope::branch_state(root, &branch, header_field(&text, "base").as_deref());
+        let entries = rule_entries(&text);
+        if state != BranchState::Active && !entries.is_empty() {
+            out.push((branch, state, entries));
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+fn render_pending(pending: &[(String, BranchState, Vec<String>)]) -> String {
+    let mut out = String::new();
+    for (branch, state, entries) in pending {
+        let how = if *state == BranchState::Merged { "merged" } else { "deleted" };
+        out.push_str(&format!("- `{branch}` ({how}) — {} rule(s):\n", entries.len()));
+        for e in entries {
+            let first = e.lines().next().unwrap_or("").trim_start_matches("- ");
+            out.push_str(&format!("  - {}\n", first.chars().take(140).collect::<String>()));
+        }
+    }
+    out.push_str("\nAsk the user, per branch, whether these hold for the whole project. Then, in the project folder: \
+                  `ragpilot brain branch-rules <branch> --promote` (keep, project-wide) or `--drop`.");
+    out
+}
+
+/// Settle a merged or deleted branch's rules: move them to the project, or
+/// drop them. Either way the branch file is archived, not deleted.
+pub fn settle_branch_rules(at: &Where, branch: &str, promote: bool) -> Result<usize> {
+    locked(|| {
+        let file = at.branch_dir(branch).join("rules.md");
+        let text = std::fs::read_to_string(&file)
+            .with_context(|| format!("No rules recorded for branch '{branch}' in this project"))?;
+        let entries = rule_entries(&text);
+        if promote {
+            let path = rules_path_for(&at.scope);
+            std::fs::create_dir_all(at.scope.dir())?;
+            let mut project = std::fs::read_to_string(&path).unwrap_or_else(|_| rules_template(&today()));
+            for e in &entries {
+                if !project.contains(e.lines().next().unwrap_or("")) {
+                    project = format!("{}\n\n{e}\n", project.trim_end());
+                }
+            }
+            std::fs::write(&path, project)?;
+        }
+        let archive = dir().join("archive").join("branch-rules");
+        std::fs::create_dir_all(&archive)?;
+        let id = match &at.scope { Scope::Project(id) => id.as_str(), Scope::Global => "global" };
+        let kept = if promote { "promoted" } else { "dropped" };
+        std::fs::rename(&file, archive.join(format!("{id}-{}-{kept}-{}.md", scope::branch_slug(branch), today())))?;
+        let _ = std::fs::remove_dir(at.branch_dir(branch));
+        Ok(entries.len())
+    })
+}
+
 pub fn threads_template(today: &str) -> String {
     format!(
         "---\ntitle: Threads\nupdated: {today}\n---\n\n\
@@ -129,23 +255,43 @@ pub fn append_note(kind: &str, text: &str, scope: &Scope) -> Result<PathBuf> {
 /// Record a correction as a standing rule. Appended, never rewritten, and
 /// skipped when the same rule is already there — an agent told the same thing
 /// twice should not produce two rules.
-pub fn append_rule(rule: &str, reason: Option<&str>, scope: &Scope) -> Result<PathBuf> {
-    locked(|| append_rule_unlocked(rule, reason, scope))
+/// Where a new rule goes. `Auto` is the default: the session's branch when it
+/// is on one, else its project — so a correction given on a feature branch
+/// stays there until someone decides it holds for the whole project.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuleTarget { Auto, Branch, Project, Global }
+
+pub fn append_rule(rule: &str, reason: Option<&str>, at: &Where, target: RuleTarget, always: bool) -> Result<PathBuf> {
+    locked(|| append_rule_unlocked(rule, reason, at, target, always))
 }
 
-fn append_rule_unlocked(rule: &str, reason: Option<&str>, scope: &Scope) -> Result<PathBuf> {
-    let path = rules_path_for(scope);
-    std::fs::create_dir_all(scope.dir())?;
-    let mut text = std::fs::read_to_string(&path)
-        .unwrap_or_else(|_| rules_template(&today()));
+fn append_rule_unlocked(rule: &str, reason: Option<&str>, at: &Where, target: RuleTarget, always: bool) -> Result<PathBuf> {
+    let branch = match target {
+        RuleTarget::Auto | RuleTarget::Branch => at.branch.as_deref(),
+        _ => None,
+    };
+    let (path, fresh) = match (target, branch, &at.scope) {
+        (RuleTarget::Global, _, _) | (_, None, Scope::Global) => (rules_path(), rules_template(&today())),
+        (_, Some(b), _) => {
+            std::fs::create_dir_all(at.branch_dir(b))?;
+            let base = at.root.as_deref().and_then(|r| scope::fork_point(r, b));
+            (at.branch_dir(b).join("rules.md"), branch_rules_template(b, base.as_deref(), &today()))
+        }
+        (_, None, scope) => {
+            std::fs::create_dir_all(scope.dir())?;
+            (rules_path_for(scope), rules_template(&today()))
+        }
+    };
+    let mut text = std::fs::read_to_string(&path).unwrap_or(fresh);
 
     let rule = rule.trim().replace('\n', " ");
     if text.contains(&rule) {
         return Ok(path);
     }
+    let label = if always { "rule (always)" } else { "rule" };
     let entry = match reason.map(str::trim).filter(|r| !r.is_empty()) {
-        Some(why) => format!("\n- **rule:** {rule}\n  **why:** {}\n", why.replace('\n', " ")),
-        None => format!("\n- **rule:** {rule}\n"),
+        Some(why) => format!("\n- **{label}:** {rule}\n  **why:** {}\n", why.replace('\n', " ")),
+        None => format!("\n- **{label}:** {rule}\n"),
     };
     if !text.ends_with('\n') {
         text.push('\n');
@@ -344,16 +490,12 @@ fn bullets(items: &[String]) -> String {
 /// The result is **never** larger than `max_tokens`. Sections are added in
 /// priority order and the one that does not fit is trimmed, not dropped
 /// silently — a truncated section says so.
-pub fn load_package(max_tokens: usize, scope: &Scope) -> Result<String> {
+pub fn load_package(max_tokens: usize, at: &Where) -> Result<String> {
+    let scope = &at.scope;
     let persona = std::fs::read_to_string(persona_path()).unwrap_or_default();
-    // The project's own rules first: they are the ones written for this work,
-    // and if the budget cuts, it cuts the general ones.
-    let mut rules = String::new();
-    if *scope != Scope::Global {
-        rules.push_str(&std::fs::read_to_string(rules_path_for(scope)).unwrap_or_default());
-        rules.push('\n');
-    }
-    rules.push_str(&std::fs::read_to_string(rules_path()).unwrap_or_default());
+    let rules = rules_for(at);
+    let pending = pending_branch_rules(at);
+    let pending = if pending.is_empty() { String::new() } else { render_pending(&pending) };
     // Only this scope's part of each day: another project's sessions and
     // notes, and untagged ones from before scopes existed, are left out.
     let dailies: Vec<(String, String)> = recent_dailies(RECENT_DAYS)
@@ -379,7 +521,7 @@ pub fn load_package(max_tokens: usize, scope: &Scope) -> Result<String> {
         _ => latest_section(&dailies, OPEN_THREADS_HEADING).map(|(d, b)| (format!("from {d}"), b)),
     };
 
-    Ok(assemble(&persona, &rules, threads.as_ref(), &recent_decisions(&dailies), max_tokens))
+    Ok(assemble(&persona, &rules, &pending, threads.as_ref(), &recent_decisions(&dailies), max_tokens))
 }
 
 /// The pure core of [`load_package`]: everything it needs is passed in, so the
@@ -387,6 +529,7 @@ pub fn load_package(max_tokens: usize, scope: &Scope) -> Result<String> {
 fn assemble(
     persona: &str,
     rules: &str,
+    pending: &str,
     threads: Option<&(String, String)>,
     decisions: &[String],
     max_tokens: usize,
@@ -422,6 +565,20 @@ fn assemble(
                 out.push_str(&body);
                 out.push_str("\n\n");
             }
+        }
+    }
+
+    // Decisions waiting on the user come before background: a merged branch's
+    // rules are otherwise invisible until someone settles them.
+    if !pending.is_empty() {
+        let header = "## Branch rules awaiting a decision\n\n".to_string();
+        let budget = max_tokens.saturating_sub(spent + tokens::estimate(&header)) / 2;
+        let body = fit(pending, budget);
+        if !body.is_empty() {
+            spent += tokens::estimate(&header) + tokens::estimate(&body);
+            out.push_str(&header);
+            out.push_str(&body);
+            out.push_str("\n\n");
         }
     }
 
@@ -471,7 +628,7 @@ fn rules_entries(text: &str) -> String {
     let kept: Vec<&str> = text
         .lines()
         .map(str::trim_end)
-        .filter(|l| l.trim_start().starts_with("- **rule:**") || l.trim_start().starts_with("**why:**"))
+        .filter(|l| l.trim_start().starts_with("- **rule") || l.trim_start().starts_with("**why:**"))
         .collect();
     kept.join("\n")
 }
@@ -619,7 +776,7 @@ fn fit_entries(text: &str, budget: usize, what: &str) -> String {
     let mut entries: Vec<String> = Vec::new();
     for line in text.lines() {
         match entries.last_mut() {
-            Some(last) if !line.trim_start().starts_with("- **rule:**") => {
+            Some(last) if !line.trim_start().starts_with("- **rule") => {
                 last.push('\n');
                 last.push_str(line);
             }
@@ -786,7 +943,7 @@ Wrote the paths module.
         let decisions = recent_decisions(&dailies);
 
         for budget in [1, 10, 50, 200, 1000, 4000] {
-            let out = assemble(&persona, &rules, Some(&threads), &decisions, budget);
+            let out = assemble(&persona, &rules, "", Some(&threads), &decisions, budget);
             assert!(
                 tokens::estimate(&out) <= budget,
                 "budget {budget} exceeded: {} tokens",
@@ -805,6 +962,7 @@ Wrote the paths module.
         let out = assemble(
             "# Pilot\n\ndirect, concise",
             rules,
+            "",
             Some(&threads),
             &recent_decisions(&dailies),
             4000,
@@ -829,7 +987,7 @@ Wrote the paths module.
             (0..400).rev().map(|i| format!("- thread opened on day {i}")).collect::<Vec<_>>().join("\n"),
         );
         let decisions: Vec<String> = (0..30).map(|i| format!("- [2026-10-0{}] decision {i}", i % 9 + 1)).collect();
-        let out = assemble("# Pilot", "", Some(&threads), &decisions, 4000);
+        let out = assemble("# Pilot", "", "", Some(&threads), &decisions, 4000);
 
         assert!(out.contains("thread opened on day 399"), "the newest thread was dropped");
         assert!(!out.contains("thread opened on day 0\n"), "the oldest thread should be the one cut");
@@ -848,7 +1006,7 @@ Wrote the paths module.
             .join("\n");
         let threads = ("still open, newest first".to_string(), "- the newest thread".to_string());
         let decisions = vec!["- [2026-10-11] the latest decision".to_string()];
-        let out = assemble("# Pilot", &rules, Some(&threads), &decisions, 6000);
+        let out = assemble("# Pilot", &rules, "", Some(&threads), &decisions, 6000);
 
         assert_eq!(out.matches("- **rule:**").count(), 30, "a rule was dropped");
         assert_eq!(out.matches("**why:**").count(), 30, "a rule lost its reason");
@@ -856,7 +1014,7 @@ Wrote the paths module.
         assert!(tokens::estimate(&out) <= 6000);
 
         // When they do not fit, whole rules are cut and the cut is counted.
-        let out = assemble("# Pilot", &rules, Some(&threads), &decisions, 2000);
+        let out = assemble("# Pilot", &rules, "", Some(&threads), &decisions, 2000);
         let shown = out.matches("- **rule:**").count();
         assert!(shown < 30 && shown > 0);
         assert_eq!(out.matches("**why:**").count(), shown, "a rule was cut from its reason");
@@ -865,7 +1023,7 @@ Wrote the paths module.
 
     #[test]
     fn an_empty_brain_says_so_instead_of_returning_nothing() {
-        let out = assemble("", "", None, &[], 1000);
+        let out = assemble("", "", "", None, &[], 1000);
         assert!(out.contains("empty"), "{out}");
     }
 

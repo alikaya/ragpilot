@@ -6,7 +6,7 @@
 
 use serde_json::json;
 
-use crate::brain::scope::Scope;
+use crate::brain::scope::{Scope, Where};
 use crate::brain::{self, runtime, vault};
 use crate::mcp::protocol::{McpRequest, McpResponse};
 
@@ -49,8 +49,9 @@ when the user refers to something decided or learned earlier.",
         }),
         json!({
             "name": "brain_note",
-            "description": "Record one thing worth keeping, the moment it happens. `kind: \"rule\"` stores \
-a correction you were given (with `why`) and loads it in every later session of this project; other projects never see it.",
+            "description": "Record one thing worth keeping, the moment it happens. `kind: \"rule\"` is a standing \
+instruction from a correction (with `why`) — facts, designs and how things work are notes or decisions, not rules. \
+A rule goes to the current branch when on one, else this project; other projects never see it.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -64,6 +65,15 @@ a correction you were given (with `why`) and loads it in every later session of 
                     "why": {
                         "type": "string",
                         "description": "For kind \"rule\": why. A rule without its reason gets misapplied."
+                    },
+                    "always": {
+                        "type": "boolean",
+                        "description": "For kind \"rule\": load it ahead of every other rule. Set it for safety rules (irreversible or external actions) and behaviour that holds whatever the topic."
+                    },
+                    "scope": {
+                        "type": "string",
+                        "enum": ["branch", "project", "global"],
+                        "description": "For kind \"rule\": override where it goes (default: branch if on one, else project)."
                     }
                 },
                 "required": ["text"]
@@ -92,22 +102,22 @@ what you finished. You write it; this only stores it.",
 ///
 /// `scope` is the project the calling session is in: what it reads is that
 /// project's plus the global records, and what it writes is that project's.
-pub async fn handle(name: &str, req: &McpRequest, args: &serde_json::Value, scope: &Scope) -> McpResponse {
+pub async fn handle(name: &str, req: &McpRequest, args: &serde_json::Value, at: &Where) -> McpResponse {
     if let Err(e) = brain::ensure_scoped() {
         return McpResponse::tool_error(req.id.clone(), format!("{name} error: {e}"));
     }
     match name {
-        "brain_load"   => load(req, args, scope).await,
+        "brain_load"   => load(req, args, at).await,
         "brain_search" => search(req, args).await,
-        "brain_note"   => note(req, args, scope).await,
-        "brain_flush"  => flush(req, args, scope).await,
+        "brain_note"   => note(req, args, at).await,
+        "brain_flush"  => flush(req, args, &at.scope).await,
         other => McpResponse::tool_error(req.id.clone(), format!("Unknown brain tool: {other}")),
     }
 }
 
 // ── brain_load ─────────────────────────────────────────────────────────────
 
-async fn load(req: &McpRequest, args: &serde_json::Value, scope: &Scope) -> McpResponse {
+async fn load(req: &McpRequest, args: &serde_json::Value, at: &Where) -> McpResponse {
     let rt = match runtime::runtime().await {
         Ok(rt) => rt,
         Err(e) => return McpResponse::tool_error(req.id.clone(), e.to_string()),
@@ -120,7 +130,7 @@ async fn load(req: &McpRequest, args: &serde_json::Value, scope: &Scope) -> McpR
         .unwrap_or(rt.config.load.max_tokens)
         .max(1);
 
-    match vault::load_package(budget, scope) {
+    match vault::load_package(budget, at) {
         Ok(text) => McpResponse::tool_text(req.id.clone(), text),
         Err(e) => McpResponse::tool_error(req.id.clone(), format!("brain_load error: {e}")),
     }
@@ -215,7 +225,7 @@ fn require_brain(req: &McpRequest) -> Option<McpResponse> {
     )
 }
 
-async fn note(req: &McpRequest, args: &serde_json::Value, scope: &Scope) -> McpResponse {
+async fn note(req: &McpRequest, args: &serde_json::Value, at: &Where) -> McpResponse {
     if let Some(refusal) = require_brain(req) {
         return refusal;
     }
@@ -229,12 +239,19 @@ async fn note(req: &McpRequest, args: &serde_json::Value, scope: &Scope) -> McpR
     // lives in its own file and is loaded at the start of every session.
     let path = if kind == "rule" {
         let why = args.get("why").and_then(|v| v.as_str());
-        match vault::append_rule(text, why, scope) {
+        let always = args.get("always").and_then(|v| v.as_bool()).unwrap_or(false);
+        let target = match args.get("scope").and_then(|v| v.as_str()) {
+            Some("branch") => vault::RuleTarget::Branch,
+            Some("project") => vault::RuleTarget::Project,
+            Some("global") => vault::RuleTarget::Global,
+            _ => vault::RuleTarget::Auto,
+        };
+        match vault::append_rule(text, why, at, target, always) {
             Ok(p) => p,
             Err(e) => return McpResponse::tool_error(req.id.clone(), format!("brain_note error: {e}")),
         }
     } else {
-        match vault::append_note(kind, text, scope) {
+        match vault::append_note(kind, text, &at.scope) {
             Ok(p) => p,
             Err(e) => return McpResponse::tool_error(req.id.clone(), format!("brain_note error: {e}")),
         }

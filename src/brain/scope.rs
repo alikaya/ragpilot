@@ -74,6 +74,107 @@ impl Scope {
     }
 }
 
+/// Where a session is: its project scope, and the branch it is on when that
+/// branch is not the project's main line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Where {
+    pub scope: Scope,
+    /// `None` on the main line (or outside git): records go to the project.
+    pub branch: Option<String>,
+    /// The project folder, for asking git about other branches.
+    pub root: Option<PathBuf>,
+}
+
+impl Where {
+    pub fn for_dir(dir: &Path) -> Where {
+        let scope = Scope::for_dir(dir);
+        let root = git(dir, &["rev-parse", "--show-toplevel"]).map(PathBuf::from);
+        let branch = match &scope {
+            Scope::Project(_) => feature_branch(dir),
+            Scope::Global => None,
+        };
+        Where { scope, branch, root }
+    }
+
+    pub fn global() -> Where {
+        Where { scope: Scope::Global, branch: None, root: None }
+    }
+
+    /// Where this session keeps a branch's own rules.
+    pub fn branch_dir(&self, branch: &str) -> PathBuf {
+        self.scope.dir().join("branches").join(branch_slug(branch))
+    }
+}
+
+/// Names treated as a project's main line besides the remote's default.
+const MAIN_LINES: &[&str] = &["main", "master", "develop", "dev", "trunk"];
+
+fn git(dir: &Path, args: &[&str]) -> Option<String> {
+    let out = std::process::Command::new("git").arg("-C").arg(dir).args(args)
+        .stderr(std::process::Stdio::null()).output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (out.status.success() && !text.is_empty()).then_some(text)
+}
+
+/// The repository's main line: the remote's default branch, else the first of
+/// the usual names that exists locally.
+pub fn default_branch(dir: &Path) -> Option<String> {
+    if let Some(head) = git(dir, &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]) {
+        return Some(head.trim_start_matches("origin/").to_string());
+    }
+    MAIN_LINES.iter()
+        .find(|b| git(dir, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{b}")]).is_some())
+        .map(|b| b.to_string())
+}
+
+/// The branch `dir` is on, when it is not a main line. A detached HEAD has none.
+pub fn feature_branch(dir: &Path) -> Option<String> {
+    let branch = git(dir, &["rev-parse", "--abbrev-ref", "HEAD"])?;
+    if branch == "HEAD" || MAIN_LINES.contains(&branch.as_str()) || Some(&branch) == default_branch(dir).as_ref() {
+        return None;
+    }
+    Some(branch)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BranchState {
+    /// Still being worked on.
+    Active,
+    /// Merged into the main line.
+    Merged,
+    /// No longer exists locally.
+    Gone,
+}
+
+/// Where `branch` forked from the main line, recorded with its first rule.
+pub fn fork_point(root: &Path, branch: &str) -> Option<String> {
+    git(root, &["merge-base", branch, &default_branch(root)?])
+}
+
+/// `base` is the fork point recorded when the branch's first rule was written.
+/// A branch that has not moved past it has no work of its own yet, and git
+/// cannot tell it apart from a merged one — it is still active.
+pub fn branch_state(root: &Path, branch: &str, base: Option<&str>) -> BranchState {
+    let Some(tip) = git(root, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]) else {
+        return BranchState::Gone;
+    };
+    if base == Some(tip.as_str()) {
+        return BranchState::Active;
+    }
+    let merged = default_branch(root).is_some_and(|main| {
+        std::process::Command::new("git").arg("-C").arg(root)
+            .args(["merge-base", "--is-ancestor", branch, &main])
+            .stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success())
+    });
+    if merged { BranchState::Merged } else { BranchState::Active }
+}
+
+/// A branch name as a single path segment: `feature/x` → `feature_x`. The
+/// real name is kept inside the file, so the mapping need not be reversible.
+pub fn branch_slug(branch: &str) -> String {
+    branch.chars().map(|c| if c.is_ascii_alphanumeric() || "._-".contains(c) { c } else { '_' }).collect()
+}
+
 /// The scope tag at the end of `line`, if it has one.
 pub fn tag_of(line: &str) -> Option<&str> {
     let line = line.trim_end();
@@ -174,6 +275,42 @@ mod tests {
         let theirs = visible_part(daily, &b());
         assert!(theirs.contains("other decision") && theirs.contains("other's note"));
         assert!(!theirs.contains("App work"));
+    }
+
+    #[test]
+    fn branch_names_become_one_path_segment() {
+        assert_eq!(branch_slug("workflow-2816"), "workflow-2816");
+        assert_eq!(branch_slug("feature/horoz"), "feature_horoz");
+    }
+
+    #[test]
+    fn a_feature_branch_is_told_apart_from_the_main_line_and_tracked_to_its_merge() {
+        let repo = std::env::temp_dir().join(format!("ragpilot_branch_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&repo);
+        std::fs::create_dir_all(&repo).unwrap();
+        let g = |args: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(&repo)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "init.defaultBranch=master"]).args(args)
+            .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().unwrap().success());
+        g(&["init", "-q"]);
+        g(&["commit", "-q", "--allow-empty", "-m", "base"]);
+        assert_eq!(feature_branch(&repo), None, "master is the main line");
+
+        g(&["checkout", "-q", "-b", "workflow-2816"]);
+        assert_eq!(feature_branch(&repo), Some("workflow-2816".into()));
+        // A rule noted right after branching: no commits of its own yet, which
+        // git alone cannot tell apart from merged.
+        let base = fork_point(&repo, "workflow-2816");
+        assert_eq!(branch_state(&repo, "workflow-2816", base.as_deref()), BranchState::Active);
+
+        g(&["commit", "-q", "--allow-empty", "-m", "work"]);
+        assert_eq!(branch_state(&repo, "workflow-2816", base.as_deref()), BranchState::Active);
+
+        g(&["checkout", "-q", "master"]);
+        g(&["merge", "-q", "--ff-only", "workflow-2816"]);
+        assert_eq!(branch_state(&repo, "workflow-2816", base.as_deref()), BranchState::Merged);
+        g(&["branch", "-q", "-d", "workflow-2816"]);
+        assert_eq!(branch_state(&repo, "workflow-2816", base.as_deref()), BranchState::Gone);
+        std::fs::remove_dir_all(&repo).ok();
     }
 
     #[test]

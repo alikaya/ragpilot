@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use super::config::BrainConfig;
 use super::engine::{self, CompileRequest};
-use super::scope::Scope;
+use super::scope::{Scope, Where};
 use super::vault;
 
 /// Instruction handed to the compiler model. Deliberately line-prefixed rather
@@ -74,7 +74,8 @@ fn take_miss() -> Option<String> {
 pub fn cmd_session_start(max_tokens: Option<usize>) -> Result<()> {
     // Read the hook payload first, whatever happens next: it is the only
     // place that says which project this session is in.
-    let scope = hook_payload().and_then(|p| p.cwd).map(|d| Scope::for_dir(&d)).unwrap_or_else(Scope::current);
+    let dir = hook_payload().and_then(|p| p.cwd).or_else(|| std::env::current_dir().ok());
+    let at = dir.as_deref().map(Where::for_dir).unwrap_or_else(Where::global);
     if super::in_compiler_subprocess() {
         // Handing the brain to the summariser would only make it summarise
         // that, and `take_miss` below would eat the marker on the way past.
@@ -96,7 +97,7 @@ pub fn cmd_session_start(max_tokens: Option<usize>) -> Result<()> {
              the transcript, or by asking — note it now with `brain_note`, then carry on.\n"
         );
     }
-    print!("{}", vault::load_package(budget, &scope)?);
+    print!("{}", vault::load_package(budget, &at)?);
     Ok(())
 }
 

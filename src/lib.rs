@@ -116,6 +116,23 @@ async fn dispatch(observer: Option<Arc<dyn ToolObserver>>) -> anyhow::Result<()>
                     let root = std::env::current_dir()?;
                     brain::hooks::install_claude(&root)
                 }
+                Some("branch-rules") => {
+                    let usage = "Usage: ragpilot brain branch-rules <branch> --promote|--drop   (in the project folder)";
+                    let branch = args.get(3).filter(|a| !a.starts_with("--")).cloned().ok_or_else(|| anyhow::anyhow!(usage))?;
+                    let promote = match (args.iter().any(|a| a == "--promote"), args.iter().any(|a| a == "--drop")) {
+                        (true, false) => true,
+                        (false, true) => false,
+                        _ => anyhow::bail!(usage),
+                    };
+                    brain::ensure_scoped()?;
+                    let at = brain::scope::Where::for_dir(&std::env::current_dir()?);
+                    if !matches!(at.scope, brain::scope::Scope::Project(_)) {
+                        anyhow::bail!("Not in a registered project — run this in the project folder.");
+                    }
+                    let n = brain::vault::settle_branch_rules(&at, &branch, promote)?;
+                    println!("{n} rule(s) of branch '{branch}' {}.", if promote { "now hold for the whole project" } else { "dropped (archived)" });
+                    Ok(())
+                }
                 Some("compile") => {
                     let light = args.iter().any(|a| a == "--light");
                     brain::compile::cmd_compile(light, engine.as_deref()).await
@@ -183,6 +200,7 @@ async fn dispatch(observer: Option<Arc<dyn ToolObserver>>) -> anyhow::Result<()>
                    ragpilot brain doctor [--fix]   Check the vault and repair what is safe\n\
                    ragpilot brain schedule [--install|--remove|--print]  Daily compile\n\
                    ragpilot brain hooks            Install the Claude Code session hooks here\n\
+                   ragpilot brain branch-rules <b> --promote|--drop  Settle a merged branch's rules\n\
                    ragpilot update                 Re-index changed files\n\
                    ragpilot status                 Show index statistics\n\
                    ragpilot paths                  Print where this project's data lives\n\

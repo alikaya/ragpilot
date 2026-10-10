@@ -189,8 +189,8 @@ async fn handle_tools_call(req: &McpRequest, ctx: Option<&Arc<McpContext>>) -> M
         // The session's project decides what the brain shows and where it
         // writes. Without a loaded project, the server's working directory.
         let root = ctx.map(|c| c.root.clone()).or_else(|| std::env::current_dir().ok());
-        let scope = root.as_deref().map(crate::brain::scope::Scope::for_dir).unwrap_or(crate::brain::scope::Scope::Global);
-        return brain::handle(&normalized, req, args, &scope).await;
+        let at = root.as_deref().map(crate::brain::scope::Where::for_dir).unwrap_or_else(crate::brain::scope::Where::global);
+        return brain::handle(&normalized, req, args, &at).await;
     }
 
     let ctx = match ctx {

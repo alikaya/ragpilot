@@ -28,6 +28,19 @@ All notable changes to **ragpilot** are documented here. The format is based on
   (which keep at least 20%); a rule is never cut away from its reason, and the
   package says how many rules it could not fit. A vault still on the old
   default budget is moved to the new one; a budget set by hand is kept.
+- **Rules can belong to a git branch.** A rule noted on a feature branch goes to
+  that branch (`brain/projects/<id>/branches/<branch>/rules.md`) and loads only
+  while it is checked out — a correction about one branch's scope no longer
+  spreads to the whole project. When the branch is merged or deleted, the next
+  session lists its rules under "Branch rules awaiting a decision";
+  `ragpilot brain branch-rules <branch> --promote|--drop` settles them, archiving
+  the file either way. The fork point is recorded with the first rule, so a
+  branch with no commits of its own is not mistaken for a merged one.
+  `brain_note` takes `scope: branch|project|global` to override the default.
+- **Always-rules.** `brain_note` takes `always: true` for rules that must hold
+  whatever the topic — safety rules above all. Always-rules load ahead of every
+  other rule, so when the budget cuts, it cuts topic rules. The tool description
+  now also says what a rule is not: facts and designs are notes or decisions.
 
 ### Fixed
 - **The session-opening package showed the oldest open threads and no recent

@@ -124,8 +124,8 @@ pub async fn bundle(req: &McpRequest, args: &serde_json::Value, ctx: &McpContext
     // Deliberately capped rather than budget-proportional: project context is
     // what a bundle is for, and the brain must never crowd it out.
     if args.get("include_brain").and_then(|v| v.as_bool()).unwrap_or(false) {
-        let scope = crate::brain::scope::Scope::for_dir(&ctx.root);
-        match crate::brain::vault::load_package(BRAIN_BUNDLE_TOKENS, &scope) {
+        let at = crate::brain::scope::Where::for_dir(&ctx.root);
+        match crate::brain::vault::load_package(BRAIN_BUNDLE_TOKENS, &at) {
             Ok(text) => {
                 used_tokens += approx_tokens(&text);
                 output.insert("brain".into(), json!(text));
