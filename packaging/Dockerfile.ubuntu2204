@@ -22,6 +22,8 @@ ENV PATH=/root/.cargo/bin:$PATH
 
 WORKDIR /src
 COPY . .
+# Self-contained ONNX Runtime even if the image ever ships one (see .cargo/config.toml).
+ENV LIBONNXRUNTIME_NO_PKG_CONFIG=1
 RUN cargo build --release --locked && strip target/release/ragpilot
 
 # build.sh lifts /out/ragpilot back out with `docker cp`, which works on the

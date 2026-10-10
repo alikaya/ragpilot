@@ -1,0 +1,7 @@
+[env]
+# ort-sys asks pkg-config for a system ONNX Runtime first and links it
+# dynamically when found. Whether a build then needs libonnxruntime.so at run
+# time depended on what happened to be installed on the build machine — and
+# removing that package broke ragpilot. Always use the ONNX Runtime ort-sys
+# downloads and embeds instead, so every build is self-contained.
+LIBONNXRUNTIME_NO_PKG_CONFIG = "1"

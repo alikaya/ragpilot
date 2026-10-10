@@ -30,6 +30,9 @@ build() {
   export CARGO_TARGET_DIR=target
   # The fastembed/ort build script downloads the ONNX Runtime it links
   # statically, so this step needs network access even with --frozen.
+  # Without this it links a system onnxruntime when one is installed, and
+  # the package silently depends on it.
+  export LIBONNXRUNTIME_NO_PKG_CONFIG=1
   cargo build --frozen --release
 }
 
