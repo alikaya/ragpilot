@@ -306,10 +306,13 @@ pub fn load_package(max_tokens: usize) -> Result<String> {
 
     // Threads first from the standing list; a vault that predates it falls back
     // to the last session's block so nothing is lost on upgrade.
+    // Newest first. `update_threads` appends, so the file runs oldest to
+    // newest — and when the list outgrows the budget, whatever comes first is
+    // what the session sees.
     let threads = match active_threads() {
         items if !items.is_empty() => Some((
-            "still open".to_string(),
-            items.iter().map(|i| format!("- {i}")).collect::<Vec<_>>().join("\n"),
+            "still open, newest first".to_string(),
+            items.iter().rev().map(|i| format!("- {i}")).collect::<Vec<_>>().join("\n"),
         )),
         _ => latest_section(&dailies, OPEN_THREADS_HEADING).map(|(d, b)| (format!("from {d}"), b)),
     };
@@ -362,8 +365,12 @@ fn assemble(
 
     if let Some((source, threads)) = threads {
         let header = format!("## Open threads ({source})\n\n");
-        let budget = max_tokens.saturating_sub(spent + tokens::estimate(&header));
-        let body = fit(threads, budget);
+        let left = max_tokens.saturating_sub(spent + tokens::estimate(&header));
+        // Threads used to take everything left, and a long list pushed recent
+        // decisions out of the package entirely. When there are decisions to
+        // carry, threads get half; whatever they do not use goes on below.
+        let budget = if decisions.is_empty() { left } else { left / 2 };
+        let body = fit_items(threads, budget, "older open threads");
         if !body.is_empty() {
             spent += tokens::estimate(&header) + tokens::estimate(&body);
             out.push_str(&header);
@@ -375,7 +382,7 @@ fn assemble(
     if !decisions.is_empty() {
         let header = "## Recent decisions\n\n".to_string();
         let budget = max_tokens.saturating_sub(spent + tokens::estimate(&header));
-        let body = fit(&decisions.join("\n"), budget);
+        let body = fit_items(&decisions.join("\n"), budget, "older decisions");
         if !body.is_empty() {
             out.push_str(&header);
             out.push_str(&body);
@@ -517,6 +524,30 @@ fn strip_bullet(line: &str) -> String {
 
 /// Trim `text` to `budget` tokens on a line boundary, marking that it was cut.
 /// Returns empty when even the marker would not fit.
+/// Like [`fit`] for a newest-first list: keeps whole items from the top and
+/// says how many were left out, so a cut list does not pass for a complete one.
+fn fit_items(text: &str, budget: usize, what: &str) -> String {
+    if budget == 0 || tokens::estimate(text) <= budget {
+        return fit(text, budget);
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    let mut kept = 0;
+    let mut body = String::new();
+    for (i, line) in lines.iter().enumerate() {
+        let candidate = if body.is_empty() { line.to_string() } else { format!("{body}\n{line}") };
+        let note = format!("\n… {} {what} not shown — brain_search finds them", lines.len() - (i + 1));
+        if tokens::estimate(&candidate) + tokens::estimate(&note) > budget {
+            break;
+        }
+        body = candidate;
+        kept = i + 1;
+    }
+    if kept == 0 {
+        return String::new();
+    }
+    format!("{body}\n… {} {what} not shown — brain_search finds them", lines.len() - kept)
+}
+
 fn fit(text: &str, budget: usize) -> String {
     if budget == 0 {
         return String::new();
@@ -693,6 +724,24 @@ Wrote the paths module.
         assert!(out.contains("markdown stays the source of truth"), "decision content missing");
         // The raw log noise is gone.
         assert!(!out.contains("[decision]"), "kind marker leaked into the package");
+    }
+
+    #[test]
+    fn a_long_thread_list_keeps_the_newest_and_leaves_room_for_decisions() {
+        // As load_package passes them: newest first.
+        let threads = (
+            "still open, newest first".to_string(),
+            (0..400).rev().map(|i| format!("- thread opened on day {i}")).collect::<Vec<_>>().join("\n"),
+        );
+        let decisions: Vec<String> = (0..30).map(|i| format!("- [2026-10-0{}] decision {i}", i % 9 + 1)).collect();
+        let out = assemble("# Pilot", "", Some(&threads), &decisions, 4000);
+
+        assert!(out.contains("thread opened on day 399"), "the newest thread was dropped");
+        assert!(!out.contains("thread opened on day 0\n"), "the oldest thread should be the one cut");
+        assert!(out.contains("## Recent decisions"), "threads crowded decisions out");
+        assert!(out.contains("decision 0"), "first decision missing");
+        assert!(out.contains("older open threads not shown"), "the cut is not reported");
+        assert!(tokens::estimate(&out) <= 4000);
     }
 
     #[test]

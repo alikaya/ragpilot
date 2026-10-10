@@ -6,6 +6,16 @@ All notable changes to **ragpilot** are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+- **The session-opening package showed the oldest open threads and no recent
+  decisions.** Threads are appended, so the list ran oldest first; once it
+  outgrew the budget the cut kept August and dropped October. Threads also took
+  everything left, so "Recent decisions" vanished from the package entirely.
+  Threads now go newest first and get half of what remains when there are
+  decisions to carry; both lists say how many items they left out. On a real
+  vault with 381 open threads the package went from 43 August threads and no
+  decisions to the 27 newest threads and 9 recent decisions, within budget.
+
 ## [0.11.0] — 2026-09-21
 
 ### Added
