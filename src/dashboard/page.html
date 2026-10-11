@@ -92,6 +92,7 @@ nav.views button.on{border-color:var(--line);color:var(--fg);background:var(--pa
     <div class="head">
       <h2>Brain</h2><span class="dim" id="bname"></span>
       <span style="flex:1"></span>
+      <select id="bscope" title="Project — a session in it sees its own rules and tasks plus global ones"></select>
       <input type="search" id="bsearch" placeholder="search the brain…" autocomplete="off">
       <button id="compile">Compile now</button>
     </div>
@@ -118,7 +119,7 @@ nav.views button.on{border-color:var(--line);color:var(--fg);background:var(--pa
 const T = "{{TOKEN}}";
 const $ = s => document.querySelector(s);
 const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-let STATE = null, POINTS = {}, VAULT = [], SECTION = 'identity';
+let STATE = null, POINTS = {}, VAULT = [], SECTION = 'identity', SCOPE = 'global', LIVE = null;
 
 const api = (p, opt) => fetch(p + (p.includes('?') ? '&' : '?') + 't=' + T, opt).then(r => r.json());
 const stat = (label, value, cls) => `<div class="stat"><b class="${cls||''}">${esc(value)}</b><span>${esc(label)}</span></div>`;
@@ -169,9 +170,14 @@ function renderBrain() {
     return;
   }
   $('#bname').textContent = b.name + ' · ' + b.engine + ' · compile ' + b.compile_model + ' · flush ' + b.flush_model;
+  $('#bscope').innerHTML = b.scopes.map(s =>
+    `<option value="${esc(s.id)}"${s.id === b.scope ? ' selected' : ''}>${esc(s.name)} · ${s.open} open${s.waiting ? ' · ' + s.waiting + ' waiting' : ''}</option>`
+  ).join('');
+  const waiting = b.waiting.proposed.length + b.waiting.stale.length + b.waiting.branches.length;
   $('#bstats').innerHTML =
     stat('rules', b.rules.length) +
-    stat('open threads', b.threads.length) +
+    stat('open tasks', b.tasks.length) +
+    stat('waiting on you', waiting, waiting ? 'warn' : 'ok') +
     stat('notes', b.notes.length) +
     stat('days logged', b.days) +
     stat('sessions today', b.sessions_today) +
@@ -190,12 +196,14 @@ function renderEntries() {
   $('#entries-label').textContent = section ? section.label : 'Files';
   $('#ecount').textContent = section ? section.entries.length + ' files' : '';
 
-  // Rules and open threads are lists, not files — show them as themselves.
+  // Rules and tasks are lists, not files — show them as themselves.
   if (SECTION === 'live') {
-    const b = STATE.brain;
+    const b = STATE.brain, w = b.waiting;
+    const waiting = w.proposed.length + w.stale.length + w.branches.length;
     $('#entries').innerHTML =
-      '<a data-live="rules">Rules<span class="m">' + b.rules.length + '</span></a>' +
-      '<a data-live="threads">Open threads<span class="m">' + b.threads.length + '</span></a>';
+      '<a data-live="waiting">Waiting on you<span class="m">' + waiting + '</span></a>' +
+      '<a data-live="tasks">Open tasks<span class="m">' + b.tasks.length + '</span></a>' +
+      '<a data-live="rules">Rules<span class="m">' + b.rules.length + '</span></a>';
     return;
   }
   $('#entries').innerHTML = (section ? section.entries : []).map(e =>
@@ -203,16 +211,36 @@ function renderEntries() {
   ).join('') || '<div class="empty">Empty.</div>';
 }
 
+const taskLine = (t, buttons) =>
+  `<li>${buttons}<span><b>${esc(t.id)}</b> ${t.status === 'taken' ? '<span class="m">[taken]</span> ' : ''}${esc(t.text)} <span class="dim">(${esc(t.stamp)})</span></span></li>`;
+const btn = (attrs, label, title) => `<button ${attrs} title="${title}">${label}</button>`;
+
 function showLive(which) {
-  const b = STATE.brain;
-  $('#file-label').textContent = which === 'rules' ? 'Rules' : 'Open threads';
+  LIVE = which;
+  const b = STATE.brain, w = b.waiting;
+  const name = (b.scopes.find(s => s.id === b.scope) || {}).name || b.scope;
   if (which === 'rules') {
+    $('#file-label').textContent = 'Rules — ' + name;
     $('#fileview').innerHTML = '<ul>' + (b.rules.map(r => `<li>${esc(r)}</li>`).join('')
       || '<li class="dim">None yet. Correct it and it will remember.</li>') + '</ul>';
-  } else {
-    $('#fileview').innerHTML = '<ul>' + (b.threads.map(t =>
-      `<li><button data-close="${esc(t)}" title="close">✓</button><span>${esc(t)}</span></li>`
+  } else if (which === 'tasks') {
+    $('#file-label').textContent = 'Open tasks — ' + name;
+    $('#fileview').innerHTML = '<ul>' + (b.tasks.filter(t => t.status !== 'proposed').map(t =>
+      taskLine(t, btn(`data-task="${esc(t.id)}" data-act="close"`, '✓', 'close'))
     ).join('') || '<li class="dim">Nothing open.</li>') + '</ul>';
+  } else {
+    $('#file-label').textContent = 'Waiting on you — ' + name;
+    let html = '';
+    if (w.proposed.length) html += '<h3>Look finished — confirm or reopen</h3><ul>' + w.proposed.map(t =>
+      taskLine(t, btn(`data-task="${esc(t.id)}" data-act="close"`, '✓', 'yes, done') + btn(`data-task="${esc(t.id)}" data-act="reopen"`, '↺', 'not done'))).join('') + '</ul>';
+    if (w.stale.length) html += '<h3>Open for 30+ days — still valid?</h3><ul>' + w.stale.map(t =>
+      taskLine(t, btn(`data-task="${esc(t.id)}" data-act="close"`, '✓', 'no longer needed'))).join('') + '</ul>';
+    if (w.branches.length) html += '<h3>Rules of merged or deleted branches</h3>' + w.branches.map(br =>
+      `<p><b>${esc(br.branch)}</b> <span class="dim">(${esc(br.how)})</span> ` +
+      btn(`data-branch="${esc(br.branch)}" data-bact="promote"`, 'keep project-wide', 'they hold for the whole project') + ' ' +
+      btn(`data-branch="${esc(br.branch)}" data-bact="drop"`, 'drop', 'they were about that branch only') +
+      '</p><ul>' + br.rules.map(r => `<li>${esc(r)}</li>`).join('') + '</ul>').join('');
+    $('#fileview').innerHTML = html || '<div class="empty">Nothing waiting.</div>';
   }
 }
 
@@ -236,22 +264,24 @@ async function search(q) {
 
 /* ── wiring ────────────────────────────────────────── */
 async function load() {
-  STATE = await api('/api/state');
+  STATE = await api('/api/state?scope=' + encodeURIComponent(SCOPE));
   $('#root').textContent = STATE.data_root;
   $('#updated').textContent = 'updated ' + new Date().toLocaleTimeString();
   renderProjects(); renderBrain();
 
   VAULT = await api('/api/vault');
-  // A pseudo-section: rules and open threads are lists, not files, but they
+  // A pseudo-section: rules and tasks are lists, not files, but they
   // are the first thing anyone opens the brain to look at.
-  VAULT.unshift({ key: 'live', label: 'Rules & threads', entries: [], count: STATE.brain.rules.length + STATE.brain.threads.length });
+  VAULT.unshift({ key: 'live', label: 'Rules & tasks', entries: [], count: STATE.brain.rules.length + STATE.brain.tasks.length });
   renderSections();
+  if (SECTION === 'live' && LIVE) showLive(LIVE);
 
   POINTS = await api('/api/points');
   renderProjects();
 }
 
 $('#refresh').onclick = load;
+$('#bscope').onchange = e => { SCOPE = e.target.value; load(); };
 $('#filter').oninput = () => STATE && renderProjects();
 let timer; $('#bsearch').oninput = e => { clearTimeout(timer); const q = e.target.value; timer = setTimeout(() => search(q), 350); };
 $('#compile').onclick = async e => {
@@ -273,8 +303,11 @@ document.addEventListener('click', async e => {
     return showFile(file.dataset.path);
   }
 
-  const close = e.target.closest('[data-close]');
-  if (close) { await api('/api/thread/close', { method: 'POST', body: JSON.stringify({ text: close.dataset.close }) }); await load(); showLive('threads'); }
+  const task = e.target.closest('[data-task]');
+  if (task) { await api('/api/task', { method: 'POST', body: JSON.stringify({ scope: SCOPE, id: task.dataset.task, action: task.dataset.act }) }); await load(); return; }
+
+  const br = e.target.closest('[data-branch]');
+  if (br) { await api('/api/branch-rules', { method: 'POST', body: JSON.stringify({ scope: SCOPE, branch: br.dataset.branch, action: br.dataset.bact }) }); await load(); return; }
 });
 
 load();

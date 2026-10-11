@@ -74,9 +74,12 @@ impl Server {
             ("GET", "/") => Response::html(PAGE.replace("{{TOKEN}}", &escape(&self.token))).with_header(
                 format!("Set-Cookie: ragpilot_dash={}; Path=/; HttpOnly; SameSite=Strict", self.token),
             ),
-            ("GET", "/api/state") => match serde_json::to_string(&state::collect()) {
-                Ok(json) => Response::json(json),
-                Err(e) => Response::text(500, &format!("state error: {e}")),
+            ("GET", "/api/state") => match state::scope_named(req.query.get("scope").map(String::as_str)) {
+                Some(scope) => match serde_json::to_string(&state::collect_for(&scope)) {
+                    Ok(json) => Response::json(json),
+                    Err(e) => Response::text(500, &format!("state error: {e}")),
+                },
+                None => Response::text(400, "unknown scope"),
             },
             ("GET", "/api/points") => {
                 let projects = state::collect().projects;
@@ -89,7 +92,8 @@ impl Server {
             ("GET", "/api/file") => self.file(&req),
             ("GET", "/api/search") => self.search(&req).await,
             ("GET", "/api/note") => self.note(&req),
-            ("POST", "/api/thread/close") => self.close_thread(&req),
+            ("POST", "/api/task") => self.task(&req),
+            ("POST", "/api/branch-rules") => self.branch_rules(&req),
             ("POST", "/api/compile") => self.compile(),
             ("GET", _) | ("POST", _) => Response::text(404, "Not found"),
             _ => Response::text(405, "Method not allowed"),
@@ -169,16 +173,49 @@ impl Server {
         }
     }
 
-    fn close_thread(&self, req: &Request) -> Response {
-        let Ok(payload) = serde_json::from_str::<serde_json::Value>(&req.body) else {
+    /// Close or reopen a task by id — the dashboard's half of confirming what
+    /// the session-end summariser proposed.
+    fn task(&self, req: &Request) -> Response {
+        let Ok(p) = serde_json::from_str::<serde_json::Value>(&req.body) else {
             return Response::text(400, "bad json");
         };
-        let Some(text) = payload.get("text").and_then(|t| t.as_str()) else {
-            return Response::text(400, "missing text");
+        let Some(scope) = state::scope_named(p.get("scope").and_then(|v| v.as_str())) else {
+            return Response::text(400, "unknown scope");
         };
-        match crate::brain::vault::update_threads(&[], &[text.to_string()], &crate::brain::scope::Scope::Global) {
-            Ok(_) => Response::json(r#"{"ok":true}"#.to_string()),
-            Err(e) => Response::text(500, &format!("close failed: {e}")),
+        let Some(id) = p.get("id").and_then(|v| v.as_str())
+            .and_then(|s| s.trim_start_matches(['T', 't']).trim_start_matches('-').parse::<u32>().ok()) else {
+            return Response::text(400, "missing id");
+        };
+        let status = match p.get("action").and_then(|v| v.as_str()) {
+            Some("close") => crate::brain::tasks::Status::Closed,
+            Some("reopen") => crate::brain::tasks::Status::Waiting,
+            _ => return Response::text(400, "action must be close or reopen"),
+        };
+        match crate::brain::tasks::set(&scope, id, status, "dashboard") {
+            Ok(t) => Response::json(serde_json::json!({ "ok": true, "task": t.label() }).to_string()),
+            Err(e) => Response::text(500, &format!("{e}")),
+        }
+    }
+
+    /// Settle a merged or deleted branch's rules: keep them project-wide, or drop.
+    fn branch_rules(&self, req: &Request) -> Response {
+        let Ok(p) = serde_json::from_str::<serde_json::Value>(&req.body) else {
+            return Response::text(400, "bad json");
+        };
+        let Some(scope @ crate::brain::scope::Scope::Project(_)) = state::scope_named(p.get("scope").and_then(|v| v.as_str())) else {
+            return Response::text(400, "branch rules belong to a project");
+        };
+        let Some(branch) = p.get("branch").and_then(|v| v.as_str()) else {
+            return Response::text(400, "missing branch");
+        };
+        let promote = match p.get("action").and_then(|v| v.as_str()) {
+            Some("promote") => true,
+            Some("drop") => false,
+            _ => return Response::text(400, "action must be promote or drop"),
+        };
+        match crate::brain::vault::settle_branch_rules(&state::where_of(&scope), branch, promote) {
+            Ok(n) => Response::json(serde_json::json!({ "ok": true, "rules": n }).to_string()),
+            Err(e) => Response::text(500, &format!("{e}")),
         }
     }
 

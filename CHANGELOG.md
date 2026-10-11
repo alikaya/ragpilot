@@ -54,6 +54,12 @@ All notable changes to **ragpilot** are documented here. The format is based on
   and the next session in that project opens with a "Waiting on the user"
   section asking to confirm it — together with tasks open for 30+ days and the
   rules of merged or deleted branches. Nothing closes without the user.
+- **Dashboard: per project.** A project picker (with each scope's open and
+  waiting counts) shows that project's rules — marked always, project or
+  global — its open tasks, and what is waiting on the user: confirm or reopen a
+  proposed task, close a stale one, keep a merged branch's rules project-wide
+  or drop them. The vault browser lists each project's files and the
+  unassigned v1 threads. The old free-text "close thread" endpoint is gone.
 
 ### Fixed
 - **The session-opening package showed the oldest open threads and no recent
