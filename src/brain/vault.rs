@@ -153,8 +153,39 @@ pub fn pending_branch_rules(at: &Where) -> Vec<(String, BranchState, Vec<String>
     out
 }
 
-fn render_pending(pending: &[(String, BranchState, Vec<String>)]) -> String {
+/// Everything the next session should ask the user: tasks proposed as done,
+/// tasks open for a month, and rules of merged or deleted branches.
+fn waiting_on_user(at: &Where) -> String {
+    use super::tasks;
     let mut out = String::new();
+    let (proposed, stale) = tasks::awaiting(&at.scope);
+    if !proposed.is_empty() {
+        out.push_str("Tasks that look finished — ask, then `brain_task` close the confirmed ones and reopen the rest:\n");
+        for t in &proposed {
+            out.push_str(&format!("- {} {} ({})\n", t.label(), t.text, t.stamp));
+        }
+        out.push('\n');
+    }
+    if !stale.is_empty() {
+        const SHOWN: usize = 10;
+        out.push_str(&format!("Open for {}+ days — still valid? Close what no longer is:\n", tasks::STALE_DAYS));
+        for t in stale.iter().take(SHOWN) {
+            out.push_str(&format!("- {} {} ({})\n", t.label(), t.text, t.stamp));
+        }
+        if stale.len() > SHOWN {
+            out.push_str(&format!("… {} more\n", stale.len() - SHOWN));
+        }
+        out.push('\n');
+    }
+    let branches = pending_branch_rules(at);
+    if !branches.is_empty() {
+        out.push_str(&render_pending(&branches));
+    }
+    out.trim_end().to_string()
+}
+
+fn render_pending(pending: &[(String, BranchState, Vec<String>)]) -> String {
+    let mut out = String::from("Rules of merged or deleted branches:\n");
     for (branch, state, entries) in pending {
         let how = if *state == BranchState::Merged { "merged" } else { "deleted" };
         out.push_str(&format!("- `{branch}` ({how}) — {} rule(s):\n", entries.len()));
@@ -438,8 +469,7 @@ pub fn load_package(max_tokens: usize, at: &Where) -> Result<String> {
     let scope = &at.scope;
     let persona = std::fs::read_to_string(persona_path()).unwrap_or_default();
     let rules = rules_for(at);
-    let pending = pending_branch_rules(at);
-    let pending = if pending.is_empty() { String::new() } else { render_pending(&pending) };
+    let pending = waiting_on_user(at);
     // Only this scope's part of each day: another project's sessions and
     // notes, and untagged ones from before scopes existed, are left out.
     let dailies: Vec<(String, String)> = recent_dailies(RECENT_DAYS)
@@ -515,7 +545,7 @@ fn assemble(
     // Decisions waiting on the user come before background: a merged branch's
     // rules are otherwise invisible until someone settles them.
     if !pending.is_empty() {
-        let header = "## Branch rules awaiting a decision\n\n".to_string();
+        let header = "## Waiting on the user\n\n".to_string();
         let budget = max_tokens.saturating_sub(spent + tokens::estimate(&header)) / 2;
         let body = fit(pending, budget);
         if !body.is_empty() {

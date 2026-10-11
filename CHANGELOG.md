@@ -48,6 +48,12 @@ All notable changes to **ragpilot** are documented here. The format is based on
   exact: the old containment match treated "kilitli 1" as a duplicate of
   "kilitli 10" and silently dropped it. A scope still on `threads.md` is read
   from it and numbered in the order the threads were opened.
+- **Finished tasks are proposed, not closed.** The session-end summariser is
+  given the project's open tasks and may answer `DONE: T-0042 <evidence>`; only
+  ids it was shown are accepted. Such a task becomes `[?]` with the evidence,
+  and the next session in that project opens with a "Waiting on the user"
+  section asking to confirm it — together with tasks open for 30+ days and the
+  rules of merged or deleted branches. Nothing closes without the user.
 
 ### Fixed
 - **The session-opening package showed the oldest open threads and no recent

@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use super::config::BrainConfig;
 use super::engine::{self, CompileRequest};
 use super::scope::{Scope, Where};
+use super::tasks;
 use super::vault;
 
 /// Instruction handed to the compiler model. Deliberately line-prefixed rather
@@ -28,13 +29,17 @@ nothing else:
 SUMMARY: <one or two sentences on what actually happened>
 DECISION: <a decision that was made and should hold in future sessions>
 OPEN: <something started but not finished, or explicitly deferred>
+DONE: <task id from OPEN TASKS> <a few words of evidence from the transcript>
 
 Rules:
 - Exactly one SUMMARY line. Zero or more DECISION and OPEN lines.
 - Write each on a single line. No markdown, no bullets, no preamble.
 - Record only what the transcript supports. Invent nothing.
 - Prefer the user's own words for decisions.
-- If nothing was decided, emit no DECISION lines. Same for OPEN.";
+- If nothing was decided, emit no DECISION lines. Same for OPEN.
+- DONE only for a task listed under OPEN TASKS, and only when the transcript
+  shows that work finished — not started, not planned. Use its id as given.
+  Do not repeat a finished task as OPEN.";
 
 /// How much of a transcript is handed to the model in one go, as a fraction of
 /// the configured daily budget.
@@ -160,6 +165,14 @@ pub async fn cmd_session_end(
     let cfg = BrainConfig::load(&super::config_path())?;
     let budget = (cfg.compiler.daily_token_budget as f64 * TRANSCRIPT_SHARE) as usize;
     let input = truncate_tokens(&text, budget.max(500));
+    // The open tasks go in with the transcript, so the summary can say which
+    // of them this session finished. Only those ids are accepted back.
+    let open = tasks::for_summary(&scope);
+    let input = if open.is_empty() {
+        input
+    } else {
+        format!("OPEN TASKS:\n{}\n\nTRANSCRIPT:\n{input}", open.iter().map(|l| format!("- {l}")).collect::<Vec<_>>().join("\n"))
+    };
 
     // From here on every failure leaves a marker, so the next session knows the
     // day was lost instead of assuming it was quiet.
@@ -180,6 +193,9 @@ pub async fn cmd_session_end(
             return Err(e);
         }
     };
+    let listed: Vec<u32> = open.iter().filter_map(|l| l.strip_prefix("T-")?.split(' ').next()?.parse().ok()).collect();
+    let done: Vec<(u32, String)> = digest.done.iter().filter(|(id, _)| listed.contains(id)).cloned().collect();
+    let proposed = tasks::propose(&scope, &done).unwrap_or_default();
     clear_miss();
     state.record(&path, total_lines);
     state.save();
@@ -191,10 +207,11 @@ pub async fn cmd_session_end(
     }
 
     eprintln!(
-        "ragpilot: session flushed to {} ({} decision(s), {} open thread(s))",
+        "ragpilot: session flushed to {} ({} decision(s), {} open, {} proposed as done)",
         written.display(),
         digest.decisions.len(),
-        digest.open_threads.len()
+        digest.open_threads.len(),
+        proposed.len()
     );
     Ok(())
 }
@@ -372,6 +389,8 @@ struct Digest {
     summary: String,
     decisions: Vec<String>,
     open_threads: Vec<String>,
+    /// Tasks the transcript shows finished: id and the evidence given.
+    done: Vec<(u32, String)>,
 }
 
 impl Digest {
@@ -390,6 +409,12 @@ impl Digest {
                 digest.decisions.push(rest);
             } else if let Some(rest) = strip_label(line, "OPEN") {
                 digest.open_threads.push(rest);
+            } else if let Some(rest) = strip_label(line, "DONE") {
+                let rest = rest.trim_start_matches(['T', 't']).trim_start_matches('-');
+                let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if let Ok(id) = digits.parse() {
+                    digest.done.push((id, rest[digits.len()..].trim().to_string()));
+                }
             }
         }
         digest
@@ -461,6 +486,12 @@ Some trailing chatter that is not labelled.";
         assert_eq!(d.decisions.len(), 2);
         assert!(d.decisions[1].contains("Alias the collection"));
         assert_eq!(d.open_threads, vec!["migrate still needs a --keep flag."]);
+    }
+
+    #[test]
+    fn digest_reads_finished_task_ids_with_their_evidence() {
+        let d = Digest::parse("SUMMARY: s\nDONE: T-0031 pushed to the AUR\n- DONE: t-7\nDONE: nothing numeric\n");
+        assert_eq!(d.done, vec![(31, "pushed to the AUR".to_string()), (7, String::new())]);
     }
 
     #[test]

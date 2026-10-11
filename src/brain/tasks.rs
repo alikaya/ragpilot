@@ -8,8 +8,12 @@
 //! ```markdown
 //! - [ ] T-0043 add move_tab_1..9 to config.toml (opened 2026-10-10)
 //! - [~] T-0042 test Shift+Alt+1..9 by hand (opened 2026-10-10; taken by pid4711)
+//! - [?] T-0031 send v0.1.13 to the AUR (opened 2026-10-10; done? 2026-10-11: pushed in session)
 //! - [x] T-0019 reinstall with install.sh (closed 2026-10-09)
 //! ```
+//!
+//! `[?]` is the session-end summariser saying a task looks finished. It is a
+//! proposal, never a close: the next session in that project asks first.
 //!
 //! The file stays markdown — readable and editable by hand, like the rest of
 //! the vault. Every write goes through the vault lock.
@@ -27,15 +31,20 @@ const CLOSED_HEADING: &str = "## Closed";
 pub enum Status {
     Waiting,
     InProgress,
+    /// The summariser thinks it is done; waiting for the user to confirm.
+    Proposed,
     Closed,
 }
 
+/// A waiting task untouched this long is asked about: still valid?
+pub const STALE_DAYS: i64 = 30;
+
 impl Status {
     fn mark(self) -> char {
-        match self { Status::Waiting => ' ', Status::InProgress => '~', Status::Closed => 'x' }
+        match self { Status::Waiting => ' ', Status::InProgress => '~', Status::Proposed => '?', Status::Closed => 'x' }
     }
     fn from_mark(c: char) -> Option<Status> {
-        match c { ' ' => Some(Status::Waiting), '~' => Some(Status::InProgress), 'x' | 'X' => Some(Status::Closed), _ => None }
+        match c { ' ' => Some(Status::Waiting), '~' => Some(Status::InProgress), '?' => Some(Status::Proposed), 'x' | 'X' => Some(Status::Closed), _ => None }
     }
 }
 
@@ -217,6 +226,7 @@ pub fn set(scope: &Scope, id: u32, status: Status, who: &str) -> Result<Task> {
         task.stamp = match status {
             Status::Waiting => opened,
             Status::InProgress => format!("{opened}; taken by {who}"),
+            Status::Proposed => format!("{opened}; done? {today}"),
             Status::Closed => format!("closed {today}"),
         };
         let out = task.clone();
@@ -229,7 +239,7 @@ pub fn set(scope: &Scope, id: u32, status: Status, who: &str) -> Result<Task> {
 /// ones first, then waiting ones newest first.
 pub fn open_lines(scope: &Scope) -> Vec<String> {
     in_load_order(load(scope)).iter().map(|t| {
-        let mark = if t.status == Status::InProgress { "[~] " } else { "" };
+        let mark = match t.status { Status::InProgress => "[~] ", Status::Proposed => "[?] ", _ => "" };
         format!("{mark}{} {} ({})", t.label(), t.text, t.stamp)
     }).collect()
 }
@@ -239,9 +249,60 @@ pub fn open_lines(scope: &Scope) -> Vec<String> {
 fn in_load_order(mut tasks: Vec<Task>) -> Vec<Task> {
     tasks.sort_by_key(|t| std::cmp::Reverse(t.id));
     let (taken, rest): (Vec<Task>, Vec<Task>) = tasks.into_iter()
-        .filter(|t| t.status != Status::Closed)
+        .filter(|t| matches!(t.status, Status::Waiting | Status::InProgress))
         .partition(|t| t.status == Status::InProgress);
     taken.into_iter().chain(rest).collect()
+}
+
+/// Mark tasks the summariser found finished as proposed, with the reason it
+/// gave. Ids that are not open in this scope are ignored — a model naming a
+/// task it was not shown proposes nothing.
+pub fn propose(scope: &Scope, done: &[(u32, String)]) -> Result<Vec<Task>> {
+    if done.is_empty() {
+        return Ok(Vec::new());
+    }
+    vault::locked(|| {
+        let mut tasks = load(scope);
+        let today = vault::today();
+        let mut out = Vec::new();
+        for (id, why) in done {
+            let Some(t) = tasks.iter_mut().find(|t| t.id == *id && matches!(t.status, Status::Waiting | Status::InProgress)) else { continue };
+            let opened = t.stamp.split(';').next().unwrap_or("").trim().to_string();
+            // Parentheses would end the stamp early when the line is read back.
+            let why: String = why.chars().map(|c| match c { '(' => '[', ')' => ']', c => c }).take(160).collect();
+            t.status = Status::Proposed;
+            t.stamp = if why.trim().is_empty() { format!("{opened}; done? {today}") } else { format!("{opened}; done? {today}: {}", why.trim()) };
+            out.push(t.clone());
+        }
+        if !out.is_empty() {
+            save(scope, &tasks)?;
+        }
+        Ok(out)
+    })
+}
+
+/// The open tasks handed to the summariser, so it can say which it finished.
+pub fn for_summary(scope: &Scope) -> Vec<String> {
+    in_load_order(load(scope)).iter().map(|t| format!("{} {}", t.label(), t.text)).collect()
+}
+
+/// What the next session should ask the user about: tasks proposed as done,
+/// and waiting ones untouched for `STALE_DAYS`, oldest first.
+pub fn awaiting(scope: &Scope) -> (Vec<Task>, Vec<Task>) {
+    let tasks = load(scope);
+    let proposed = tasks.iter().filter(|t| t.status == Status::Proposed).cloned().collect();
+    let today = chrono::Local::now().date_naive();
+    let mut stale: Vec<Task> = tasks.into_iter().filter(|t| {
+        t.status == Status::Waiting
+            && opened_on(&t.stamp).is_some_and(|d| (today - d).num_days() >= STALE_DAYS)
+    }).collect();
+    stale.sort_by_key(|t| t.id);
+    (proposed, stale)
+}
+
+fn opened_on(stamp: &str) -> Option<chrono::NaiveDate> {
+    let date = stamp.strip_prefix("opened ")?.get(..10)?;
+    chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").ok()
 }
 
 /// Every task of a scope, for `brain_task list`.
@@ -280,6 +341,22 @@ mod tests {
         let tasks = vec![mk(2, Status::Waiting), mk(4, Status::InProgress), mk(7, Status::Waiting), mk(5, Status::Waiting), mk(1, Status::Closed)];
         let order: Vec<u32> = in_load_order(tasks).iter().map(|t| t.id).collect();
         assert_eq!(order, vec![4, 7, 5, 2]);
+    }
+
+    #[test]
+    fn a_proposed_task_round_trips_and_leaves_the_open_list() {
+        let t = Task { id: 31, status: Status::Proposed, text: "AUR gönderimi".into(), stamp: "opened 2026-10-10; done? 2026-10-11: pushed [master]".into() };
+        assert_eq!(Task::parse(&t.render()), Some(t.clone()));
+        let w = Task { id: 30, status: Status::Waiting, text: "x".into(), stamp: "opened 2026-10-10".into() };
+        let ids: Vec<u32> = in_load_order(vec![t, w]).iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![30], "a proposed task is asked about, not listed as open work");
+    }
+
+    #[test]
+    fn the_opening_date_is_read_from_the_stamp() {
+        assert_eq!(opened_on("opened 2026-08-27"), chrono::NaiveDate::from_ymd_opt(2026, 8, 27));
+        assert_eq!(opened_on("opened 2026-08-27; taken by pid1"), chrono::NaiveDate::from_ymd_opt(2026, 8, 27));
+        assert_eq!(opened_on("closed 2026-08-27"), None);
     }
 
     #[test]

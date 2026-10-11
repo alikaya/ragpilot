@@ -335,7 +335,8 @@ fn task(req: &McpRequest, args: &serde_json::Value, scope: &Scope) -> McpRespons
 
     let text = match args.get("action").and_then(|v| v.as_str()).unwrap_or("list") {
         "list" => {
-            let open: Vec<String> = tasks::open_lines(scope);
+            let mut open: Vec<String> = tasks::open_lines(scope);
+            open.extend(tasks::awaiting(scope).0.iter().map(|t| format!("[?] {} {} ({})", t.label(), t.text, t.stamp)));
             if open.is_empty() { "No open tasks in this project.".to_string() } else { open.join("\n") }
         }
         "add" => {
