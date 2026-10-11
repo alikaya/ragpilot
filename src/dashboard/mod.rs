@@ -155,7 +155,10 @@ impl Server {
             Ok(runtime) => runtime,
             Err(e) => return Response::text(400, &e.to_string()),
         };
-        match runtime.search(query, 12, None).await {
+        let Some(scope) = state::scope_named(req.query.get("scope").map(String::as_str)) else {
+            return Response::text(400, "unknown scope");
+        };
+        match runtime.search_scoped(query, 12, None, &state::where_of(&scope)).await {
             Ok(hits) => {
                 let items: Vec<serde_json::Value> = hits
                     .iter()

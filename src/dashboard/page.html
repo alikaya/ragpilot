@@ -254,7 +254,7 @@ async function search(q) {
   if (!q.trim()) { renderEntries(); return; }
   $('#entries-label').textContent = 'Search';
   $('#ecount').textContent = 'searching…';
-  const hits = await api('/api/search?q=' + encodeURIComponent(q));
+  const hits = await api('/api/search?scope=' + encodeURIComponent(SCOPE) + '&q=' + encodeURIComponent(q));
   if (!Array.isArray(hits)) { $('#ecount').textContent = 'unavailable'; return; }
   $('#ecount').textContent = hits.length + ' hits';
   $('#entries').innerHTML = hits.map(h =>

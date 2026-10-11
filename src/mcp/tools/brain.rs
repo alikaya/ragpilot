@@ -121,7 +121,7 @@ pub async fn handle(name: &str, req: &McpRequest, args: &serde_json::Value, at: 
     }
     match name {
         "brain_load"   => load(req, args, at).await,
-        "brain_search" => search(req, args).await,
+        "brain_search" => search(req, args, at).await,
         "brain_note"   => note(req, args, at).await,
         "brain_flush"  => flush(req, args, &at.scope).await,
         "brain_task"   => task(req, args, &at.scope),
@@ -152,7 +152,7 @@ async fn load(req: &McpRequest, args: &serde_json::Value, at: &Where) -> McpResp
 
 // ── brain_search ───────────────────────────────────────────────────────────
 
-async fn search(req: &McpRequest, args: &serde_json::Value) -> McpResponse {
+async fn search(req: &McpRequest, args: &serde_json::Value, at: &Where) -> McpResponse {
     let query = match args.get("query").and_then(|v| v.as_str()) {
         Some(q) => q,
         None => return McpResponse::tool_error(req.id.clone(), "Missing 'query'".into()),
@@ -175,7 +175,7 @@ async fn search(req: &McpRequest, args: &serde_json::Value) -> McpResponse {
         Err(e) => return McpResponse::tool_error(req.id.clone(), e.to_string()),
     };
 
-    match rt.search(query, limit, area).await {
+    match rt.search_scoped(query, limit, area, at).await {
         Ok(hits) if hits.is_empty() => {
             McpResponse::tool_text(req.id.clone(), "Nothing found in the brain.".into())
         }

@@ -158,7 +158,7 @@ pub async fn search(req: &McpRequest, args: &serde_json::Value, ctx: &McpContext
     // Brain-only: no project index is touched, so this answers even when the
     // project index is empty or stale.
     if scope == "brain" {
-        return match brain_results(&query, limit).await {
+        return match brain_results(&query, limit, &ctx.root).await {
             Ok(items) => McpResponse::tool_text(
                 req.id.clone(),
                 serde_json::to_string_pretty(&json!({ "brain": items })).unwrap_or_default(),
@@ -191,7 +191,7 @@ pub async fn search(req: &McpRequest, args: &serde_json::Value, ctx: &McpContext
     // `both` keeps the two sets apart rather than interleaving them: the scores
     // come from different collections and are not comparable.
     if scope == "both" {
-        let brain = brain_results(&query, limit).await.unwrap_or_else(|e| vec![json!({ "error": e })]);
+        let brain = brain_results(&query, limit, &ctx.root).await.unwrap_or_else(|e| vec![json!({ "error": e })]);
         let out = serde_json::to_string_pretty(&json!({ "project": items, "brain": brain }))
             .unwrap_or_default();
         return McpResponse::tool_text(req.id.clone(), out);
@@ -361,8 +361,9 @@ fn has_dirty_files(ctx: &McpContext) -> bool {
 }
 
 /// Brain-side results for `scope: brain | both`, in the brain's own shape.
-async fn brain_results(query: &str, limit: u64) -> Result<Vec<serde_json::Value>, String> {
+async fn brain_results(query: &str, limit: u64, root: &std::path::Path) -> Result<Vec<serde_json::Value>, String> {
     let rt = crate::brain::runtime::runtime().await.map_err(|e| e.to_string())?;
-    let hits = rt.search(query, limit, None).await.map_err(|e| e.to_string())?;
+    let at = crate::brain::scope::Where::for_dir(root);
+    let hits = rt.search_scoped(query, limit, None, &at).await.map_err(|e| e.to_string())?;
     Ok(hits.iter().map(super::brain::format_hit).collect())
 }

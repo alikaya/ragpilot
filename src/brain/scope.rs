@@ -234,6 +234,12 @@ pub fn sees_path(at: &Where, rel: &str) -> bool {
     if rel.starts_with("unassigned/") || rel.starts_with("archive/branch-rules/") {
         return false;
     }
+    // v1's thread lists: tasks.md replaced them. The search index can still
+    // hold the old global list — 400 items from every project — until the
+    // brain is re-indexed, and the file name alone does not say it moved.
+    if rel == "threads.md" || rel.ends_with("/threads.md") {
+        return false;
+    }
     let Some(rest) = rel.strip_prefix("projects/") else { return true };
     let (id, inner) = rest.split_once('/').unwrap_or((rest, ""));
     if at.scope != Scope::Project(id.to_string()) {
@@ -318,6 +324,8 @@ mod tests {
         assert!(!sees_path(&at, "projects/app-11111111/branches/other/rules.md"));
         assert!(!sees_path(&at, "projects/other-22222222/rules.md"));
         assert!(!sees_path(&at, "unassigned/threads.md"));
+        assert!(!sees_path(&at, "threads.md"), "v1's global list, possibly still in the index");
+        assert!(sees_path(&at, "tasks.md"));
         assert!(!sees_path(&at, "archive/branch-rules/x.md"));
         let main = Where { scope: a(), branch: None, root: None };
         assert!(!sees_path(&main, "projects/app-11111111/branches/workflow-2816/rules.md"));

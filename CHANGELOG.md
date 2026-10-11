@@ -60,6 +60,12 @@ All notable changes to **ragpilot** are documented here. The format is based on
   proposed task, close a stale one, keep a merged branch's rules project-wide
   or drop them. The vault browser lists each project's files and the
   unassigned v1 threads. The old free-text "close thread" endpoint is gone.
+- **Brain search is scoped too.** `brain_search`, `rag_search` with `scope:
+  brain|both` and the dashboard search drop another project's files, other
+  branches' rules, unassigned and archived items and v1 thread lists, and cut a
+  daily-log hit down to the lines its own scope may see — a hit with none is
+  dropped. They fetch more than asked so filtering still fills the page.
+  Knowledge notes and skills stay visible to every session for now.
 
 ### Fixed
 - **An unreachable Qdrant broke the MCP session.** `qdrant-client` reports its
