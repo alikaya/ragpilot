@@ -107,11 +107,13 @@ pub fn collect() -> State {
 
 /// The scope a dashboard request names: `global`, or a project id that the
 /// brain holds records for. Anything else is refused, not resolved — the id
-/// becomes part of a path.
+/// becomes part of a path. Project ids are `slug-hash`, letters, digits and
+/// dashes only; allowing a dot let `..` through, and `projects/..` is the
+/// vault root, so a "project" write landed in the global files.
 pub fn scope_named(name: Option<&str>) -> Option<brain::scope::Scope> {
     match name {
         None | Some("global") | Some("") => Some(brain::scope::Scope::Global),
-        Some(id) if id.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+        Some(id) if id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
             && brain::dir().join("projects").join(id).is_dir() => Some(brain::scope::Scope::Project(id.to_string())),
         _ => None,
     }

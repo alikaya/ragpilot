@@ -172,7 +172,14 @@ pub fn branch_state(root: &Path, branch: &str, base: Option<&str>) -> BranchStat
 /// A branch name as a single path segment: `feature/x` → `feature_x`. The
 /// real name is kept inside the file, so the mapping need not be reversible.
 pub fn branch_slug(branch: &str) -> String {
-    branch.chars().map(|c| if c.is_ascii_alphanumeric() || "._-".contains(c) { c } else { '_' }).collect()
+    let slug: String = branch.chars().map(|c| if c.is_ascii_alphanumeric() || "._-".contains(c) { c } else { '_' }).collect();
+    // Never `.` or `..`: the slug is a path segment, and a branch name can
+    // arrive from outside git (the dashboard). Git itself forbids both.
+    match slug.strip_prefix('.') {
+        Some(rest) => format!("_{rest}"),
+        None if slug.is_empty() => "_".to_string(),
+        None => slug,
+    }
 }
 
 /// The scope tag at the end of `line`, if it has one.
@@ -198,23 +205,47 @@ pub fn untagged(line: &str) -> &str {
 /// decides for itself by its own tag; any other line belongs to the session
 /// block above it, which decides by the tag on its heading.
 pub fn visible_part(text: &str, scope: &Scope) -> String {
+    text.lines().zip(visible_lines(text, scope)).filter(|(_, v)| *v).map(|(l, _)| l).collect::<Vec<_>>().join("\n")
+}
+
+/// Per line of a daily log, whether `scope` may see it — the rule of
+/// [`visible_part`], kept line-aligned so a search hit (a line range) can be
+/// checked against it.
+pub fn visible_lines(text: &str, scope: &Scope) -> Vec<bool> {
     let mut out = Vec::new();
     let mut block_visible = true; // the `# date` title and anything before a block
     for line in text.lines() {
         if line.starts_with("## ") {
             block_visible = scope.sees(tag_of(line));
-            if block_visible {
-                out.push(line);
-            }
+            out.push(block_visible);
         } else if is_note(line) {
-            if scope.sees(tag_of(line)) {
-                out.push(line);
-            }
-        } else if block_visible {
-            out.push(line);
+            out.push(scope.sees(tag_of(line)));
+        } else {
+            out.push(block_visible);
         }
     }
-    out.join("\n")
+    out
+}
+
+/// Whether a session at `at` may see a vault file at all, by its path
+/// relative to the vault. Daily logs are decided per line instead.
+pub fn sees_path(at: &Where, rel: &str) -> bool {
+    let rel = rel.trim_start_matches("./");
+    if rel.starts_with("unassigned/") || rel.starts_with("archive/branch-rules/") {
+        return false;
+    }
+    let Some(rest) = rel.strip_prefix("projects/") else { return true };
+    let (id, inner) = rest.split_once('/').unwrap_or((rest, ""));
+    if at.scope != Scope::Project(id.to_string()) {
+        return false;
+    }
+    match inner.strip_prefix("branches/") {
+        Some(branch_path) => {
+            let slug = branch_path.split('/').next().unwrap_or("");
+            at.branch.as_deref().map(branch_slug).as_deref() == Some(slug)
+        }
+        None => true,
+    }
 }
 
 /// `- HH:MM [kind] …`, as `append_note` writes it.
@@ -278,9 +309,28 @@ mod tests {
     }
 
     #[test]
+    fn a_session_sees_only_its_own_project_files_and_branch() {
+        let at = Where { scope: a(), branch: Some("workflow-2816".into()), root: None };
+        assert!(sees_path(&at, "knowledge/note.md"));
+        assert!(sees_path(&at, "rules.md"));
+        assert!(sees_path(&at, "projects/app-11111111/rules.md"));
+        assert!(sees_path(&at, "projects/app-11111111/branches/workflow-2816/rules.md"));
+        assert!(!sees_path(&at, "projects/app-11111111/branches/other/rules.md"));
+        assert!(!sees_path(&at, "projects/other-22222222/rules.md"));
+        assert!(!sees_path(&at, "unassigned/threads.md"));
+        assert!(!sees_path(&at, "archive/branch-rules/x.md"));
+        let main = Where { scope: a(), branch: None, root: None };
+        assert!(!sees_path(&main, "projects/app-11111111/branches/workflow-2816/rules.md"));
+    }
+
+    #[test]
     fn branch_names_become_one_path_segment() {
         assert_eq!(branch_slug("workflow-2816"), "workflow-2816");
         assert_eq!(branch_slug("feature/horoz"), "feature_horoz");
+        // Path segments that would climb out of branches/.
+        assert_eq!(branch_slug(".."), "_.");
+        assert_eq!(branch_slug("."), "_");
+        assert_eq!(branch_slug(""), "_");
     }
 
     #[test]

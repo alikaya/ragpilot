@@ -206,6 +206,11 @@ pub fn settle_branch_rules(at: &Where, branch: &str, promote: bool) -> Result<us
         let file = at.branch_dir(branch).join("rules.md");
         let text = std::fs::read_to_string(&file)
             .with_context(|| format!("No rules recorded for branch '{branch}' in this project"))?;
+        // The file must say it belongs to this branch: a slug collision or a
+        // crafted name must never settle — and archive — some other file.
+        if header_field(&text, "branch").as_deref() != Some(branch) {
+            anyhow::bail!("No rules recorded for branch '{branch}' in this project");
+        }
         let entries = rule_entries(&text);
         if promote {
             let path = rules_path_for(&at.scope);
