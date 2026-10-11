@@ -25,7 +25,10 @@ pub struct QdrantStore {
 
 impl QdrantStore {
     pub fn new(config: &QdrantConfig) -> Result<Self> {
-        let mut builder = Qdrant::from_url(&config.url);
+        // The client's version check reports with println!, onto stdout — which
+        // is the MCP channel. With Qdrant down, "Failed to obtain server
+        // version…" landed between JSON-RPC messages and broke the session.
+        let mut builder = Qdrant::from_url(&config.url).skip_compatibility_check();
         if let Some(ref key) = config.api_key {
             builder = builder.api_key(key.clone());
         }

@@ -346,7 +346,7 @@ async fn cmd_doctor() -> anyhow::Result<()> {
             let qdrant_ok = tokio::task::spawn_blocking({
                 let url = cfg.qdrant.url.clone();
                 move || {
-                    let client = qdrant_client::Qdrant::from_url(&url).build();
+                    let client = qdrant_client::Qdrant::from_url(&url).skip_compatibility_check().build();
                     client.is_ok()
                 }
             })

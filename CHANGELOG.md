@@ -62,6 +62,10 @@ All notable changes to **ragpilot** are documented here. The format is based on
   unassigned v1 threads. The old free-text "close thread" endpoint is gone.
 
 ### Fixed
+- **An unreachable Qdrant broke the MCP session.** `qdrant-client` reports its
+  server-version check with `println!` — onto stdout, the JSON-RPC channel — so
+  "Failed to obtain server version…" landed between messages and the client
+  dropped the session. The check is skipped; stdout carries only JSON-RPC.
 - **The session-opening package showed the oldest open threads and no recent
   decisions.** Threads are appended, so the list ran oldest first; once it
   outgrew the budget the cut kept August and dropped October. Threads also took
