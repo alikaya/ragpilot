@@ -94,6 +94,7 @@ All notable changes to **ragpilot** are documented here. The format is based on
 - **Vue components.** Functions in `.vue` files are symbols, calls in the script
   and in the template are edges, and a component is a symbol whose callers are
   the templates that use it. Existing indexes pick this up on their own.
+- `.jsx` files are parsed as JavaScript; they used to be indexed as plain text.
 - Rust calls inside macro arguments (`assert_eq!(f(), 1)`, `tokio::select!`).
 - `benchmark/call_accuracy`: measures reported callers against compilers.
 

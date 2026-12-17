@@ -388,7 +388,7 @@ mod tests {
             let language = match path.rsplit('.').next().unwrap() {
                 "py" => "python",
                 "ts" => "typescript",
-                "js" => "javascript",
+                ext @ ("js" | "jsx") => crate::indexer::file_language(ext),
                 "rs" | "toml" => "rust",
                 "vue" => "vue",
                 "go" => "go",
@@ -600,6 +600,17 @@ mod tests {
         let files: Vec<(&str, &str)> = files.iter().map(|(p, s)| (p.as_str(), s.as_str())).collect();
         let g = Graph::of(&files).await;
         g.callers("src/m0.rs::k::S0::go").await;
+    }
+
+    #[tokio::test]
+    async fn jsx_files_are_read_as_javascript() {
+        let g = Graph::of(&[
+            ("src/api.js", "export function load() {}\n"),
+            ("src/App.jsx", "import { load } from './api'\nexport const App = () => (\n  <ul onClick={() => load()}>{load()}</ul>\n)\n"),
+            ("src/Page.jsx", "import { App } from './App'\nexport function Page() {\n  return App()\n}\n"),
+        ]).await;
+        assert_eq!(g.callers("src/api.js::load").await, (at(&["src/App.jsx:3"]), vec![]));
+        assert_eq!(g.callers("src/App.jsx::App").await, (at(&["src/Page.jsx:3"]), vec![]));
     }
 
     #[tokio::test]

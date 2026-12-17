@@ -330,7 +330,7 @@ pub fn file_language(extension: &str) -> &'static str {
     match extension {
         "rs" => "rust",
         "py" => "python",
-        "js" | "mjs" | "cjs" => "javascript",
+        "js" | "jsx" | "mjs" | "cjs" => "javascript",
         "ts" | "tsx" => "typescript",
         "vue" => "vue",
         "go" => "go",
