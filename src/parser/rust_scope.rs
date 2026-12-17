@@ -273,11 +273,14 @@ impl<'a> Walker<'a> {
                     }
                     return Some(self.ancestor(depth));
                 }
-                member(self.path(base), name).or_else(|| {
+                // Evaluated once: a path can be very long.
+                let on = self.path(base);
+                if on.as_deref() == Some(EXTERNAL) {
                     // `Default::default`, `T::from`: known to be external, not
                     // what it returns.
-                    self.path(base).filter(|t| t == EXTERNAL)
-                })
+                    return on;
+                }
+                member(on, name)
             }
             "generic_type" | "generic_type_with_turbofish" => self.path(n.child_by_field_name("type")?),
             "bracketed_type" | "qualified_type" => {
@@ -1186,7 +1189,9 @@ fn rewrite(parser: &mut Parser, n: Node, src: &str, skip: usize, out: &mut [u8],
         }
         let leaf = src[name.byte_range()].rsplit("::").next().unwrap_or("");
         let item = n.parent().filter(|p| matches!(p.kind(), "declaration_list" | "source_file"));
-        let inner = &src[start + 1..end - 1];
+        // In unfinished code the closing bracket may be missing.
+        let closed = matches!(bytes.get(end.wrapping_sub(1)), Some(b')' | b']' | b'}'));
+        let Some(inner) = src.get(start + 1..end.saturating_sub(1)).filter(|_| closed) else { continue };
         if bytes[start] == b'{' {
             if item.is_some() || leaf.contains("quote") { continue }
             let inner = match leaf {

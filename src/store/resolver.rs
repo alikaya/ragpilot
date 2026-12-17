@@ -6,7 +6,7 @@
 //! moving a function would leave every caller in other, unchanged files
 //! pointing at the old place.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
@@ -69,6 +69,9 @@ impl Landing {
 /// (they are usually cycles).
 const MAX_DEPTH: usize = 16;
 
+/// How many searches for `impl` blocks may be under way inside one another.
+const MAX_IMPL_SEARCHES: usize = 4;
+
 pub struct Resolver<'c> {
     conn: &'c Connection,
     landings: RefCell<HashMap<(String, String), Landing>>,
@@ -76,6 +79,7 @@ pub struct Resolver<'c> {
     impl_blocks: RefCell<HashMap<String, Vec<String>>>,
     /// Rust module lookups under way: glob imports often go in circles.
     looking: RefCell<HashSet<(String, String)>>,
+    impl_searches: Cell<usize>,
 }
 
 fn is_class(kind: &str) -> bool {
@@ -108,6 +112,7 @@ impl<'c> Resolver<'c> {
             name_counts: RefCell::default(),
             impl_blocks: RefCell::default(),
             looking: RefCell::default(),
+            impl_searches: Cell::default(),
         }
     }
 
@@ -449,6 +454,18 @@ impl<'c> Resolver<'c> {
         if let Some(hit) = self.impl_blocks.borrow().get(class) {
             return Ok(hit.clone());
         }
+        // What an `impl` is for may depend on other `impl`s. Each starts a new
+        // search, so the depth of one does not bound a chain of them.
+        if self.impl_searches.get() >= MAX_IMPL_SEARCHES {
+            return Ok(Vec::new());
+        }
+        self.impl_searches.set(self.impl_searches.get() + 1);
+        let found = self.find_impls(class);
+        self.impl_searches.set(self.impl_searches.get() - 1);
+        found
+    }
+
+    fn find_impls(&self, class: &str) -> Result<Vec<String>> {
         // Against asking again while an answer is being worked out.
         self.impl_blocks.borrow_mut().insert(class.to_string(), Vec::new());
         let leaf = class.rsplit("::").next().unwrap_or(class);

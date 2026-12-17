@@ -62,7 +62,18 @@ impl TreeSitterParser {
 }
 
 impl Parser for TreeSitterParser {
+    /// One file that trips the parser must not end the index run or the server.
     fn parse(&self, path: &str, content: &str, language: &str) -> ParsedFile {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.parse_file(path, content, language)))
+            .unwrap_or_else(|_| {
+                tracing::warn!("{path}: parser failed, file left out of the symbol graph");
+                ParsedFile { path: path.to_string(), ..ParsedFile::default() }
+            })
+    }
+}
+
+impl TreeSitterParser {
+    fn parse_file(&self, path: &str, content: &str, language: &str) -> ParsedFile {
         if path == "Cargo.toml" || path.ends_with("/Cargo.toml") {
             let facts = super::rust_scope::manifest(path, content);
             return ParsedFile { path: path.to_string(), facts, ..ParsedFile::default() };
@@ -315,7 +326,7 @@ fn parse_with(
             let mut sites = collect_call_sites(call_src.as_bytes(), call_root, calls);
             if exposed.is_some() {
                 // `name_(…)` stands for `name!(…)`.
-                let is_macro = |n: &Node| src.get(n.end_byte() - 1) == Some(&b'!');
+                let is_macro = |n: &Node| n.end_byte().checked_sub(1).and_then(|i| src.get(i)) == Some(&b'!');
                 sites.retain(|n| !is_macro(n));
                 sites.extend(collect_call_sites(src, root, calls).into_iter().filter(|n| src.get(n.end_byte()) == Some(&b'!')));
             }
@@ -1065,6 +1076,23 @@ mod tests {
         parse_lang(&format!("fn f() {{ let x = {}; }}", nested("(", ")")), "rust");
         parse_lang(&format!("fn f() {{ v!({}); }}", nested("(", ")")), "rust");
         parse_lang(&format!("<template>{}</template>", "<p>".repeat(20_000)), "vue");
+    }
+
+    #[test]
+    fn unfinished_macros_do_not_panic() {
+        let parser = TreeSitterParser::new();
+        for src in ["foo!( }", "foo!(é }", "foo!(", "fn f() { foo!(é", "fn f() { foo![é } }", "foo!{é"] {
+            parser.parse_file("test.rs", src, "rust");
+        }
+    }
+
+    #[test]
+    fn long_paths_and_chains_take_linear_effort() {
+        let start = std::time::Instant::now();
+        parse(&format!("fn f() {{ T::{}z(); }}", "a::".repeat(200)));
+        parse(&format!("fn f() {{ x{}; }}", ".map(|a| a.b())".repeat(200)));
+        parse(&format!("fn f() {{ {}x{}; }}", "Some(".repeat(200), ")".repeat(200)));
+        assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
     }
 
     #[test]

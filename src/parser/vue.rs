@@ -51,6 +51,7 @@ pub fn as_script(src: &str) -> Script {
         out: src.bytes().map(|b| if b == b'\n' { b } else { b' ' }).collect(),
         components: Vec::new(),
         setup: false,
+        unfinished: 0,
     };
     s.file();
     Script {
@@ -67,13 +68,19 @@ struct Reader<'a> {
     out: Vec<u8>,
     components: Vec<(usize, String)>,
     setup: bool,
+    /// Tags without an end seen so far.
+    unfinished: usize,
 }
 
 impl<'a> Reader<'a> {
     fn file(&mut self) {
         let mut at = 0;
         while let Some(open) = self.next_tag(at, self.src.len()) {
-            let Some(tag) = self.tag(open) else { at = open + 1; continue };
+            let Some(tag) = self.tag(open) else {
+                if self.give_up() { return }
+                at = open + 1;
+                continue;
+            };
             at = tag.end;
             if tag.closing || tag.self_closing {
                 continue;
@@ -87,7 +94,7 @@ impl<'a> Reader<'a> {
             if tag.name == "script" {
                 self.setup |= attribute("setup").is_some();
                 self.keep(at..end);
-                self.put(end, b";");
+                if end < self.src.len() { self.put(end, b";") }
             }
             at = end;
         }
@@ -102,7 +109,11 @@ impl<'a> Reader<'a> {
             let Some(start) = tag_at else {
                 return self.src.len();
             };
-            let Some(tag) = self.tag(start) else { at = start + 1; continue };
+            let Some(tag) = self.tag(start) else {
+                if self.give_up() { return self.src.len() }
+                at = start + 1;
+                continue;
+            };
             at = tag.end;
             if tag.closing {
                 let Some(depth) = open.iter().rposition(|n| *n == tag.name) else { continue };
@@ -132,6 +143,13 @@ impl<'a> Reader<'a> {
                 open.push(tag.name);
             }
         }
+    }
+
+    /// A tag that does not end was read to the end of the file. Doing so for
+    /// every `<` of a large broken file would take minutes.
+    fn give_up(&mut self) -> bool {
+        self.unfinished += 1;
+        self.unfinished > 50
     }
 
     fn interpolations(&mut self, text: std::ops::Range<usize>) {
@@ -279,8 +297,9 @@ pub fn finish(script: &Script, src: &str, parsed: &mut ParsedFile) {
 
     if !script.setup {
         let prefix = format!("{}::", parsed.path);
+        let lines: Vec<&str> = src.lines().collect();
         for call in parsed.calls.iter_mut().filter(|c| c.target == OPEN || c.target == UNKNOWN) {
-            let line = src.lines().nth(call.call_line - 1).unwrap_or("");
+            let line = lines.get(call.call_line - 1).copied().unwrap_or("");
             if call.target == UNKNOWN && !line.contains(&format!("this.{}", call.callee_name)) {
                 continue;
             }
@@ -394,8 +413,17 @@ mod tests {
     }
 
     #[test]
+    fn a_large_broken_file_is_given_up_on() {
+        let start = std::time::Instant::now();
+        as_script(&format!("<template>{}", "<a ".repeat(300_000)));
+        as_script(&"<a x=\" ".repeat(100_001));
+        assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+    }
+
+    #[test]
     fn broken_markup_does_not_break_the_script() {
         for src in ["<template><div", "<template>{{ a", "<template></b></template>", "<template><p :a=\"", "<", "<script setup",
+            "<script setup>const a = 1", "<script>", "<template><p #=\"é\" :=\"é\"@=\"é\">",
             "<template><li><li><li></template><script setup>const a = () => b()</script>"] {
             assert_eq!(as_script(src).text.len(), src.len());
         }

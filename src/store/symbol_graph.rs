@@ -589,6 +589,19 @@ mod tests {
         assert_eq!(g.callers("use.ts::last").await, (vec![], vec![]));
     }
 
+    /// What each `impl` is for depends on where those of the next type are.
+    #[tokio::test]
+    async fn a_long_chain_of_rust_impls_does_not_exhaust_the_stack() {
+        let mut files = vec![("src/lib.rs".to_string(), (0..3000).map(|i| format!("mod m{i};\n")).collect::<String>())];
+        for i in 0..3000 {
+            files.push((format!("src/m{i}.rs"), format!(
+                "pub struct S{i};\nmod k {{ impl crate::m{n}::S{n}::S{i} {{ fn go(&self) {{}} }} }}\npub fn f(s: S{i}) {{ s.go(); }}\n", n = i + 1)));
+        }
+        let files: Vec<(&str, &str)> = files.iter().map(|(p, s)| (p.as_str(), s.as_str())).collect();
+        let g = Graph::of(&files).await;
+        g.callers("src/m0.rs::k::S0::go").await;
+    }
+
     #[tokio::test]
     async fn vue_components_and_what_they_call_are_found() {
         let g = Graph::of(&[
