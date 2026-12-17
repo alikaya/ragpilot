@@ -78,8 +78,8 @@ No Rust toolchain, no compile. Download the tarball from the
 [latest release](https://github.com/alikaya/ragpilot/releases/latest) and:
 
 ```bash
-tar -xzf ragpilot-0.12.0-x86_64-linux-gnu.tar.gz
-cd ragpilot-0.12.0-x86_64-linux-gnu
+tar -xzf ragpilot-0.12.1-x86_64-linux-gnu.tar.gz
+cd ragpilot-0.12.1-x86_64-linux-gnu
 ./install.sh
 ```
 

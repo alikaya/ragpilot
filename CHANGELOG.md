@@ -6,6 +6,8 @@ All notable changes to **ragpilot** are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.12.1] — 2026-12-17
+
 ### Fixed
 - **Callers that import the project by its own name were dropped.** Tests,
   examples and sibling packages of a monorepo write `import { z } from
