@@ -7,6 +7,26 @@ All notable changes to **ragpilot** are documented here. The format is based on
 ## [Unreleased]
 
 ### Changed
+- **Callers are resolved, not matched by name.** `nav_symbol_resolve`,
+  `nav_call_graph`, `impact_analyze` and `review_semantic_diff` used to report
+  every call of the same name, so each of five `get` methods listed the callers
+  of all five. In Python, TypeScript and JavaScript a call is now followed
+  through scopes, imports, re-exports, inheritance and known types to the
+  definition it reaches. On seven open-source projects, checked against the
+  TypeScript compiler and pyright, 9–36% of the reported caller files were
+  right before; 94–100% are now (`benchmark/call_accuracy`).
+- **`called_by` is what is certain; `possible_callers` is the rest.** A call
+  whose receiver type is unknown is listed apart (30 at most, with a count of
+  the others) instead of passing for a caller. Other languages still match by
+  name: certain when the name is defined once in the project, possible
+  otherwise. `impact_analyze` follows only certain callers and says how many
+  it left out.
+- **Symbols of one file no longer overwrite each other.** Two classes with a
+  method of the same name each keep their own entry, with its `class`. Every
+  call line is kept (`more_lines`), not just the first per caller.
+- **The graph of an existing index is refreshed on its own**, when the MCP
+  server starts or at the next index run: files are parsed again, nothing is
+  embedded again.
 - **The brain is scoped to the project a session runs in.** Rules, open threads
   and log entries now belong to a project (from the hook's `cwd`, or the MCP
   server's root; the nearest registered ancestor wins), and a session sees only
@@ -66,6 +86,12 @@ All notable changes to **ragpilot** are documented here. The format is based on
   daily-log hit down to the lines its own scope may see — a hit with none is
   dropped. They fetch more than asked so filtering still fills the page.
   Knowledge notes and skills stay visible to every session for now.
+
+### Added
+- Calls at module level and in anonymous callbacks (tests, above all) and
+  `new Foo()` are part of the symbol graph; so are TypeScript's generator
+  functions, private methods and arrow-function class fields.
+- `benchmark/call_accuracy`: measures reported callers against compilers.
 
 ### Fixed
 - **An unreachable Qdrant broke the MCP session.** `qdrant-client` reports its

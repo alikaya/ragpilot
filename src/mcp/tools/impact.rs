@@ -4,7 +4,7 @@ use serde_json::json;
 
 use super::McpContext;
 use crate::mcp::protocol::{McpRequest, McpResponse};
-use crate::parser::Symbol;
+use crate::parser::{CallRef, Symbol};
 
 pub fn tool_definitions() -> Vec<serde_json::Value> {
     vec![json!({
@@ -35,22 +35,7 @@ struct AffectedSym {
     line:     usize,
     distance: usize,
     via:      String,
-}
-
-/// Whether `name` has more than one definition in the project. Counts are
-/// resolved lazily and memoised in `def_counts` so repeated frontier checks
-/// stay cheap.
-async fn is_ambiguous(
-    ctx: &McpContext,
-    def_counts: &mut std::collections::HashMap<String, usize>,
-    name: &str,
-) -> bool {
-    if let Some(&n) = def_counts.get(name) {
-        return n > 1;
-    }
-    let n = ctx.symbol_graph.resolve(name).await.map(|v| v.len()).unwrap_or(0);
-    def_counts.insert(name.to_string(), n);
-    n > 1
+    via_id:   String,
 }
 
 pub async fn analyze(req: &McpRequest, args: &serde_json::Value, ctx: &McpContext) -> McpResponse {
@@ -98,66 +83,42 @@ pub async fn analyze(req: &McpRequest, args: &serde_json::Value, ctx: &McpContex
     }
 
     // ── Transitive caller walk (the same edges nav_call_graph uses) ────────
-    // Call edges match by name; a name defined in several places (e.g. `new`,
-    // `remove`) would attribute every same-named call in the project to this
-    // seed. Such ambiguous names are not walked — except when the user asked
-    // for them explicitly — and a signal reports the ambiguity instead.
+    // Only calls that resolve to the symbol itself are followed: one wrong
+    // edge on a common name would pull in half the project two hops later.
+    // Calls that merely might reach a seed are reported, not walked.
     let max_hops  = ctx.config.symbol_graph.max_depth.clamp(1, 5);
     let max_nodes = ctx.config.symbol_graph.max_nodes.max(1);
 
-    let explicit: HashSet<String> = symbol_names.iter().cloned().collect();
-    // name → project-wide definition count, resolved lazily (see is_ambiguous).
-    let mut def_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-
-    let mut ambiguous_skipped: Vec<String> = Vec::new();
     let mut visited: HashSet<String> = seeds.iter().map(|s| s.id.clone()).collect();
     let mut affected: Vec<AffectedSym> = Vec::new();
-    let mut frontier: Vec<String> = {
-        let mut names: Vec<String> = Vec::new();
-        for s in &seeds {
-            if names.contains(&s.name) {
-                continue;
-            }
-            let ambiguous = is_ambiguous(ctx, &mut def_counts, &s.name).await;
-            if ambiguous && !explicit.contains(&s.name) {
-                if !ambiguous_skipped.contains(&s.name) {
-                    ambiguous_skipped.push(s.name.clone());
-                }
-                continue;
-            }
-            names.push(s.name.clone());
-        }
-        names.sort();
-        names
-    };
+    let mut unresolved_callers: Vec<(&Symbol, Vec<CallRef>)> = Vec::new();
+    let mut frontier: Vec<Symbol> = seeds.clone();
     let mut truncated = false;
 
     'walk: for hop in 1..=max_hops {
-        if frontier.is_empty() {
-            break;
-        }
-        let mut next: Vec<String> = Vec::new();
+        let mut next: Vec<Symbol> = Vec::new();
         for callee in &frontier {
-            let callers = match ctx.symbol_graph.callers(callee).await {
-                Ok(c)  => c,
-                Err(_) => continue,
-            };
-            for call in callers {
-                // caller_id format: "<path>::<symbol name>"; paths never
-                // contain "::", so the first separator splits correctly.
-                let Some((path, name)) = call.caller_id.split_once("::") else { continue };
+            let Ok(callers) = ctx.symbol_graph.callers(callee).await else { continue };
+            if hop == 1 && !callers.possible.is_empty() {
+                if let Some(seed) = seeds.iter().find(|s| s.id == callee.id) {
+                    unresolved_callers.push((seed, callers.possible));
+                }
+            }
+            for call in callers.certain {
                 if !visited.insert(call.caller_id.clone()) {
                     continue;
                 }
+                let (path, name) = call.split_caller();
                 affected.push(AffectedSym {
                     name:     name.to_string(),
                     path:     path.to_string(),
                     line:     call.call_line,
                     distance: hop,
-                    via:      callee.clone(),
+                    via:      callee.name.clone(),
+                    via_id:   callee.id.clone(),
                 });
-                if !is_ambiguous(ctx, &mut def_counts, name).await {
-                    next.push(name.to_string());
+                if let Ok(Some(sym)) = ctx.symbol_graph.symbol(&call.caller_id).await {
+                    next.push(sym);
                 }
                 if affected.len() >= max_nodes {
                     truncated = true;
@@ -165,8 +126,6 @@ pub async fn analyze(req: &McpRequest, args: &serde_json::Value, ctx: &McpContex
                 }
             }
         }
-        next.sort();
-        next.dedup();
         frontier = next;
     }
 
@@ -191,7 +150,7 @@ pub async fn analyze(req: &McpRequest, args: &serde_json::Value, ctx: &McpContex
     for seed in &seeds {
         let direct: Vec<&AffectedSym> = affected
             .iter()
-            .filter(|a| a.distance == 1 && a.via == seed.name)
+            .filter(|a| a.distance == 1 && a.via_id == seed.id)
             .collect();
         if direct.is_empty() {
             continue;
@@ -213,17 +172,18 @@ pub async fn analyze(req: &McpRequest, args: &serde_json::Value, ctx: &McpContex
             name
         ));
     }
-    for name in &ambiguous_skipped {
+    for (seed, calls) in &unresolved_callers {
+        let files: HashSet<&str> = calls.iter().map(|c| c.split_caller().0).collect();
         breaking_signals.push(format!(
-            "Symbol '{}' is defined in multiple places — name-based caller matching would be unreliable, so its call-graph walk was skipped (pass it explicitly in 'symbols' to force it)",
-            name
+            "{} more call(s) to a '{}' in {} file(s) could not be resolved and may reach {} — not followed; nav_symbol_resolve lists them",
+            calls.len(), seed.name, files.len(), seed.path
         ));
     }
     for name in &symbol_names {
-        if is_ambiguous(ctx, &mut def_counts, name).await {
+        let paths: Vec<&str> = seeds.iter().filter(|s| s.name.eq_ignore_ascii_case(name)).map(|s| s.path.as_str()).collect();
+        if paths.len() > 1 {
             breaking_signals.push(format!(
-                "Note: '{}' has multiple definitions in the project — some listed callers may refer to the other definitions",
-                name
+                "Note: '{}' has {} definitions and all of them were analyzed; pass 'paths' to narrow it down", name, paths.len()
             ));
         }
     }

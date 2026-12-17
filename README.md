@@ -487,6 +487,7 @@ src/
     mod.rs             Symbol/import/call data structures
     regex_parser.rs    Language-specific regex parser (fallback)
     tree_sitter_parser.rs  Multi-language tree-sitter parser (tags.scm engine, 11 languages)
+    scope.rs           Scopes, imports and types of Python / TypeScript / JavaScript files
   embedder/
     mod.rs             Embedder trait + factory
     local.rs           fastembed wrapper
@@ -496,6 +497,7 @@ src/
     qdrant.rs          Qdrant implementation
     sqlite.rs          SQLite schema and connection manager
     symbol_graph.rs    Symbol graph store
+    resolver.rs        Which definition a call reaches
     project_tree.rs    Project tree store
     impact_index.rs    Reverse dependency store
   mcp/
@@ -511,6 +513,7 @@ src/
       review.rs        review_semantic_diff
 queries/               Per-language tree-sitter queries (.scm) — embedded, overridable per project
 benchmark/             Reproducible performance / token-efficiency harness (run_benchmark.sh)
+  call_accuracy/       Reported callers checked against the TypeScript compiler and pyright (run.sh)
 ```
 
 > **Note on tool names:** MCP tools use underscores (e.g. `rag_search`), not dots. Some clients (Antigravity/Gemini, Copilot, Cursor) reject or silently drop names containing dots. Legacy dotted names are still accepted by the dispatcher for backward compatibility.

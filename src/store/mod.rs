@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod qdrant;
 pub mod sqlite;
+pub mod resolver;
 pub mod symbol_graph;
 pub mod project_tree;
 pub mod impact_index;

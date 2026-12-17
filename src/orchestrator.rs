@@ -195,14 +195,7 @@ impl IndexOrchestrator {
 
         // --- Symbol graph ---
         if self.config.symbol_graph.enabled {
-            let parsed = self.parser.parse(rel_str, content, &language);
-            self.symbol_graph.upsert(rel_str, &parsed.symbols, &parsed.imports, &parsed.calls).await
-                .unwrap_or_else(|e| tracing::warn!("symbol_graph upsert: {e}"));
-
-            // Impact index: record what this file imports
-            let imported: Vec<String> = parsed.imports.iter().map(|i| i.from_module.clone()).collect();
-            self.impact_index.update_imports(rel_str, &imported).await
-                .unwrap_or_else(|e| tracing::warn!("impact_index update: {e}"));
+            self.update_graph(rel_str, content, &language).await;
         }
 
         // --- Project tree ---
@@ -212,6 +205,16 @@ impl IndexOrchestrator {
 
         tracing::debug!("Reindexed: {}", rel_str);
         Ok(())
+    }
+
+    /// Parse a file into the symbol graph and the impact index.
+    async fn update_graph(&self, rel_str: &str, content: &str, language: &str) {
+        let parsed = self.parser.parse(rel_str, content, language);
+        let imported: Vec<String> = parsed.imports.iter().map(|i| i.from_module.clone()).collect();
+        self.symbol_graph.upsert(parsed).await
+            .unwrap_or_else(|e| tracing::warn!("symbol_graph upsert: {e}"));
+        self.impact_index.update_imports(rel_str, &imported).await
+            .unwrap_or_else(|e| tracing::warn!("impact_index update: {e}"));
     }
 
     async fn remove_file(&self, rel_str: &str) {
@@ -229,6 +232,25 @@ impl IndexOrchestrator {
 
     pub async fn ensure_index_with_progress(&self, force: bool) -> Result<EnsureIndexResult> {
         self.ensure_index_inner(force, true).await
+    }
+
+    /// Bring the symbol graph of an already indexed project up to the current
+    /// parser, without embedding anything. A no-op when it is up to date.
+    /// Takes no index lock: files are replaced one by one with what any other
+    /// writer would write, and a lock left behind by a client that kills its
+    /// server at startup would block indexing for good.
+    pub async fn refresh_graph(&self) -> Result<()> {
+        if !self.config.symbol_graph.enabled || !self.symbol_graph.is_outdated().await? {
+            return Ok(());
+        }
+        let state = crate::indexer::IndexState::load(&self.paths.state())?;
+        for rel in state.file_hashes.keys() {
+            let path = self.root.join(rel);
+            if let Ok(content) = tokio::fs::read_to_string(&path).await {
+                self.update_graph(rel, &content, language_of(&path)).await;
+            }
+        }
+        self.symbol_graph.mark_current().await
     }
 
     async fn ensure_index_inner(&self, force: bool, show_progress: bool) -> Result<EnsureIndexResult> {
@@ -292,6 +314,10 @@ impl IndexOrchestrator {
             }
         }
 
+        // Rows written by an older parser: re-parse every file. Cheap next to
+        // indexing, since nothing is embedded again.
+        let rebuild_graph = self.config.symbol_graph.enabled && self.symbol_graph.is_outdated().await?;
+
         let max_parallel_files = self.config.indexing.max_parallel_files.max(1);
         for group in files.chunks(max_parallel_files) {
             for abs_path in group {
@@ -327,6 +353,8 @@ impl IndexOrchestrator {
                             tracing::warn!("reindex failed for '{}': {e}", rel_str);
                         }
                     }
+                } else if rebuild_graph {
+                    self.update_graph(&rel_str, &content, language_of(abs_path)).await;
                 }
 
                 if let Some(ref bar) = pb {
@@ -337,6 +365,10 @@ impl IndexOrchestrator {
 
         if let Some(bar) = pb {
             bar.finish_with_message(format!("{} files indexed", indexed));
+        }
+
+        if rebuild_graph {
+            self.symbol_graph.mark_current().await?;
         }
 
         // Save state
@@ -355,4 +387,9 @@ impl IndexOrchestrator {
 
         Ok(EnsureIndexResult { dirty_count, indexed, duration_ms: start.elapsed().as_millis() })
     }
+}
+
+fn language_of(path: &Path) -> &'static str {
+    let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    file_language(&ext)
 }

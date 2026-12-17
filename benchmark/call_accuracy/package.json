@@ -1,0 +1,5 @@
+{
+  "private": true,
+  "description": "Compilers that say where every call really goes",
+  "dependencies": { "pyright": "1.1.414", "typescript": "5.9.3" }
+}

@@ -116,10 +116,14 @@ pub async fn analyze(root: &Path, target_arg: Option<&str>) -> Result<DiffReport
         if ch.change == "added" {
             continue;
         }
-        if let Ok(callers) = sg.callers(&ch.symbol).await {
-            let mut seen = HashSet::new();
-            for c in callers {
-                let (cpath, csym) = split_caller_id(&c.caller_id);
+        // Only calls that resolve to the changed definition, not every call to
+        // something of the same name.
+        let definitions = sg.resolve(&ch.symbol).await.unwrap_or_default();
+        let mut seen = HashSet::new();
+        for def in definitions.iter().filter(|d| d.path == ch.path) {
+            for c in sg.callers(def).await.unwrap_or_default().certain {
+                let (cpath, csym) = c.split_caller();
+                let (cpath, csym) = (cpath.to_string(), csym.to_string());
                 // Don't list the symbol calling itself within its own file.
                 if csym == ch.symbol && cpath == ch.path {
                     continue;
@@ -128,8 +132,8 @@ pub async fn analyze(root: &Path, target_arg: Option<&str>) -> Result<DiffReport
                     ch.callers.push(CallerRef { symbol: csym, path: cpath, line: c.call_line });
                 }
             }
-            ch.callers.truncate(MAX_REFS);
         }
+        ch.callers.truncate(MAX_REFS);
         if let Ok(mut affected) = impact.get_affected(&[ch.path.clone()]).await {
             affected.retain(|p| p != &ch.path);
             affected.sort();
@@ -295,13 +299,6 @@ fn lang_of(path: &str) -> &'static str {
         l @ ("rust" | "python" | "javascript" | "typescript" | "go" | "java"
             | "kotlin" | "scala" | "ruby" | "php" | "swift" | "lua" | "gdscript" | "gdshader" | "qml") => l,
         _ => "",
-    }
-}
-
-fn split_caller_id(id: &str) -> (String, String) {
-    match id.rsplit_once("::") {
-        Some((p, s)) => (p.to_string(), s.to_string()),
-        None => (String::new(), id.to_string()),
     }
 }
 

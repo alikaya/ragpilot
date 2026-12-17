@@ -24,11 +24,11 @@
 //! language whose query fails to compile is skipped (its files fall back to
 //! regex) rather than panicking, so a bad grammar/query degrades gracefully.
 //!
-//! It is a *parser*, not a type resolver: callee → definition is still matched
-//! by name downstream (the symbol graph), not by semantic resolution.
+//! For Python and JavaScript/TypeScript a second pass ([`super::scope`]) also
+//! records where each callee comes from, so the symbol graph can tell calls to
+//! same-named definitions apart. Other languages are matched by name only.
 
 use std::collections::HashMap;
-use std::collections::HashSet;
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -67,7 +67,7 @@ impl Parser for TreeSitterParser {
         // symbol of its own is what the usage edges point at.
         let file_symbol = (language == "qml").then_some("component");
         if let Some(spec) = spec {
-            if let Some(parsed) = parse_with(spec, path, content, file_symbol) {
+            if let Some(parsed) = parse_with(spec, language, path, content, file_symbol) {
                 return parsed;
             }
         }
@@ -253,110 +253,111 @@ fn build_overrides(dir: &Path) -> HashMap<String, LangSpec> {
     m
 }
 
-fn parse_with(spec: &LangSpec, path: &str, content: &str, file_symbol: Option<&str>) -> Option<ParsedFile> {
+fn parse_with(
+    spec: &LangSpec,
+    language: &str,
+    path: &str,
+    content: &str,
+    file_symbol: Option<&str>,
+) -> Option<ParsedFile> {
     let mut parser = TsParser::new();
     parser.set_language(&spec.language).ok()?;
     let tree = parser.parse(content, None)?;
     let root = tree.root_node();
     let src = content.as_bytes();
 
-    let (symbols, calls) = match &spec.extractor {
+    let (defs, sites) = match &spec.extractor {
         Extractor::Bespoke { symbols, calls } => {
-            let syms = collect_symbols(path, content, src, root, symbols);
-            let cs = collect_calls(content, src, root, calls, &syms);
-            (syms, cs)
+            (collect_definitions(content, src, root, symbols), collect_call_sites(src, root, calls))
         }
-        Extractor::Tags(q) => collect_from_tags(path, content, src, root, q, file_symbol),
+        Extractor::Tags(q) => collect_from_tags(content, src, root, q),
     };
+    let (mut symbols, ids) = name_symbols(path, defs);
+    if let Some(kind) = file_symbol {
+        symbols.insert(0, file_level_symbol(path, content, kind));
+    }
+
+    let relative: HashMap<usize, String> = ids.iter()
+        .map(|(range, id)| (range.start, id[path.len() + 2..].to_string()))
+        .collect();
+    let facts = super::scope::analyze(language, root, content, &relative);
+    let calls = link_calls(path, content, &sites, &ids, &symbols, file_symbol.is_some(), facts.as_ref());
     let imports = collect_imports(path, content, src, root, spec.uses.as_ref());
 
-    Some(ParsedFile { path: path.to_string(), symbols, imports, calls })
+    Some(ParsedFile { path: path.to_string(), symbols, imports, calls, facts: facts.unwrap_or_default() })
 }
+
+/// A definition as captured by a query, before it is given an id.
+struct Definition<'t> {
+    name: String,
+    kind: String,
+    node: Node<'t>,
+}
+
+/// Node holding the callee name of one call.
+type CallSite<'t> = Node<'t>;
 
 /// Generic extraction from a `tags.scm` query: `@definition.<kind>` (with a
 /// child `@name`) yields symbols with full node spans; `@reference.call` /
-/// `@reference.send` (with `@name` = callee) yield call edges attributed to the
-/// enclosing symbol. Bare `@name` / `@reference.<other>` / `@doc` captures are
-/// ignored, so navigation-only tags don't pollute the symbol graph.
-fn collect_from_tags(
-    path: &str,
+/// `@reference.send` (with `@name` = callee) yield call sites. Bare `@name` /
+/// `@reference.<other>` / `@doc` captures are ignored, so navigation-only tags
+/// don't pollute the symbol graph — except `@reference.class` on a `new X()`
+/// expression, which is a call by another name.
+fn collect_from_tags<'t>(
     content: &str,
     src: &[u8],
-    root: Node,
+    root: Node<'t>,
     query: &Query,
-    file_symbol: Option<&str>,
-) -> (Vec<Symbol>, Vec<CallRef>) {
+) -> (Vec<Definition<'t>>, Vec<CallSite<'t>>) {
     let names = query.capture_names();
     let mut cursor = QueryCursor::new();
-    let mut symbols = Vec::new();
-    // Spans the whole file, so it also owns the uses no smaller symbol
-    // encloses; innermost-wins attribution keeps every other one intact.
-    if let Some(kind) = file_symbol {
-        let stem = std::path::Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or(path);
-        let last = content.lines().count().max(1);
-        symbols.push(Symbol {
-            id: format!("{path}::{stem}"),
-            path: path.to_string(),
-            name: stem.to_string(),
-            kind: kind.to_string(),
-            start_line: 1,
-            end_line: last,
-        });
-    }
-    let mut call_sites: Vec<(String, usize)> = Vec::new();
+    let mut defs = Vec::new();
+    let mut sites = Vec::new();
 
     let mut it = cursor.matches(query, root, src);
     while let Some(m) = it.next() {
-        let mut name: Option<(String, Node)> = None;
-        let mut def: Option<(String, Node)> = None;
+        let mut name: Option<Node> = None;
+        let mut def: Option<(&str, Node)> = None;
         let mut is_call = false;
 
         for cap in m.captures {
             let cn = names[cap.index as usize];
             if cn == "name" {
-                name = Some((content[cap.node.byte_range()].to_string(), cap.node));
+                name = Some(cap.node);
             } else if let Some(kind) = cn.strip_prefix("definition.") {
-                def = Some((kind.to_string(), cap.node));
+                def = Some((kind, cap.node));
             } else if cn == "reference.call" || cn == "reference.send" {
                 is_call = true;
+            } else if cn == "reference.class" {
+                is_call = matches!(cap.node.kind(), "new_expression" | "object_creation_expression");
             }
         }
 
         match (name, def) {
-            (Some((nm, _)), Some((kind, node))) => {
-                let start = node.start_position().row + 1;
-                let end = node.end_position().row + 1;
-                symbols.push(Symbol {
-                    id: format!("{path}::{nm}"),
-                    path: path.to_string(),
-                    name: nm,
-                    kind,
-                    start_line: start,
-                    end_line: end.max(start),
+            (Some(name), Some((kind, node))) => {
+                // `{ run: () => … }` and `exports.run = function …` define
+                // something that is reached through an object.
+                let member = matches!(node.kind(), "pair" | "assignment_expression");
+                defs.push(Definition {
+                    name: content[name.byte_range()].to_string(),
+                    kind: if member { "method" } else { kind }.to_string(),
+                    node,
                 });
             }
-            (Some((nm, nnode)), None) if is_call => {
-                call_sites.push((nm, nnode.start_position().row + 1));
+            (Some(name), None) if is_call => {
+                // `new ns.Type()` — the callee is the last member.
+                sites.push(name.child_by_field_name("property").unwrap_or(name));
             }
             _ => {}
         }
     }
 
-    let mut seen: HashSet<(String, String)> = HashSet::new();
-    let mut calls = Vec::new();
-    for (callee, line) in call_sites {
-        let Some(caller_id) = enclosing_symbol(&symbols, line) else { continue };
-        if seen.insert((caller_id.clone(), callee.clone())) {
-            calls.push(CallRef { caller_id, callee_name: callee, call_line: line });
-        }
-    }
-
-    (symbols, calls)
+    (defs, sites)
 }
 
 // ─── Extraction (language-agnostic) ──────────────────────────────────────────
 
-fn collect_symbols(path: &str, content: &str, src: &[u8], root: Node, query: &Query) -> Vec<Symbol> {
+fn collect_definitions<'t>(content: &str, src: &[u8], root: Node<'t>, query: &Query) -> Vec<Definition<'t>> {
     let names = query.capture_names();
     let mut cursor = QueryCursor::new();
     let mut out = Vec::new();
@@ -364,35 +365,152 @@ fn collect_symbols(path: &str, content: &str, src: &[u8], root: Node, query: &Qu
     let mut it = cursor.matches(query, root, src);
     while let Some(m) = it.next() {
         let mut name: Option<String> = None;
-        let mut kind: Option<&str> = None;
-        let mut start = 0usize;
-        let mut end = 0usize;
+        let mut def: Option<(&str, Node)> = None;
 
         for cap in m.captures {
             let cap_name = names[cap.index as usize];
             if cap_name == "name" {
                 name = Some(content[cap.node.byte_range()].to_string());
             } else {
-                kind = Some(cap_name);
-                start = cap.node.start_position().row + 1;
-                end = cap.node.end_position().row + 1;
+                def = Some((cap_name, cap.node));
             }
         }
 
-        if let (Some(name), Some(kind)) = (name, kind) {
-            out.push(Symbol {
-                id: format!("{path}::{name}"),
-                path: path.to_string(),
-                name,
-                kind: kind.to_string(),
-                start_line: start,
-                end_line: end.max(start),
-            });
+        if let (Some(name), Some((kind, node))) = (name, def) {
+            out.push(Definition { name, kind: kind.to_string(), node });
         }
     }
 
     out
 }
+
+fn collect_call_sites<'t>(src: &[u8], root: Node<'t>, query: &Query) -> Vec<CallSite<'t>> {
+    let names = query.capture_names();
+    let mut cursor = QueryCursor::new();
+    let mut out = Vec::new();
+
+    let mut it = cursor.matches(query, root, src);
+    while let Some(m) = it.next() {
+        out.extend(m.captures.iter().filter(|c| names[c.index as usize] == "callee").map(|c| c.node));
+    }
+
+    out
+}
+
+/// In QML the file is itself a component; see [`TreeSitterParser::parse`].
+fn file_level_symbol(path: &str, content: &str, kind: &str) -> Symbol {
+    let stem = Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or(path);
+    Symbol {
+        id: format!("{path}::{stem}"),
+        path: path.to_string(),
+        name: stem.to_string(),
+        kind: kind.to_string(),
+        start_line: 1,
+        end_line: content.lines().count().max(1),
+        container: String::new(),
+    }
+}
+
+type Ids = Vec<(std::ops::Range<usize>, String)>;
+
+/// Give every definition an id built from the symbols it is nested in, so two
+/// classes of one file can each have a `get`. When a scope defines a name more
+/// than once, the definition the name ends up meaning — the outermost, then
+/// the last (after its `@overload`s) — keeps the plain id and the others get
+/// their line as an extra segment.
+fn name_symbols(path: &str, mut defs: Vec<Definition>) -> (Vec<Symbol>, Ids) {
+    defs.sort_by_key(|d| (d.node.start_byte(), std::cmp::Reverse(d.node.end_byte())));
+    defs.dedup_by(|b, a| a.node.start_byte() == b.node.start_byte() && a.name == b.name);
+
+    // Innermost enclosing definition of each definition.
+    let mut parents: Vec<Option<usize>> = Vec::with_capacity(defs.len());
+    let mut stack: Vec<usize> = Vec::new();
+    for (i, d) in defs.iter().enumerate() {
+        while stack.last().is_some_and(|&o| defs[o].node.end_byte() <= d.node.start_byte()) {
+            stack.pop();
+        }
+        parents.push(stack.last().copied());
+        stack.push(i);
+    }
+
+    let depth = |i: usize| std::iter::successors(defs[i].node.parent(), |n| n.parent()).count();
+    let mut principal: HashMap<(Option<usize>, &str), usize> = HashMap::new();
+    for (i, d) in defs.iter().enumerate() {
+        principal.entry((parents[i], d.name.as_str()))
+            .and_modify(|best| if depth(i) <= depth(*best) { *best = i })
+            .or_insert(i);
+    }
+
+    let is_class = |i: usize| matches!(
+        defs[i].kind.as_str(), "class" | "struct" | "impl" | "trait" | "interface" | "object");
+    // What the ids of the members start with.
+    let mut prefixes: Vec<String> = Vec::with_capacity(defs.len());
+    let mut symbols = Vec::with_capacity(defs.len());
+    let mut ids = Ids::with_capacity(defs.len());
+    for (i, d) in defs.iter().enumerate() {
+        let prefix = parents[i].map_or(path, |p| prefixes[p].as_str());
+        let start = d.node.start_position().row + 1;
+        let plain = format!("{prefix}::{}", d.name);
+        let id = if principal[&(parents[i], d.name.as_str())] == i {
+            plain.clone()
+        } else {
+            format!("{prefix}::L{start}::{}", d.name)
+        };
+        symbols.push(Symbol {
+            id: id.clone(),
+            path: path.to_string(),
+            name: d.name.clone(),
+            kind: d.kind.clone(),
+            start_line: start,
+            end_line: (d.node.end_position().row + 1).max(start),
+            container: parents[i].filter(|&p| is_class(p)).map(|p| prefixes[p].clone()).unwrap_or_default(),
+        });
+        // The methods of every `impl X` block belong to `X`.
+        prefixes.push(if d.kind == "impl" { plain } else { id.clone() });
+        ids.push((d.node.byte_range(), id));
+    }
+
+    (symbols, ids)
+}
+
+/// Turn call sites into edges from the innermost enclosing symbol. A call at
+/// file level, or inside callbacks no symbol encloses, belongs to the file.
+fn link_calls(
+    path: &str,
+    content: &str,
+    sites: &[CallSite],
+    ids: &Ids,
+    symbols: &[Symbol],
+    has_file_symbol: bool,
+    facts: Option<&super::scope::ScopeFacts>,
+) -> Vec<CallRef> {
+    let file_id = match symbols.first() {
+        Some(s) if has_file_symbol => s.id.clone(),
+        _ => format!("{path}::{FILE_SCOPE}"),
+    };
+    let mut out = Vec::new();
+    for site in sites {
+        let at = site.start_byte();
+        // `ids` is sorted by start: the last range that contains it is innermost.
+        let end = ids.partition_point(|(r, _)| r.start <= at);
+        let caller_id = ids[..end].iter().rev().find(|(r, _)| at < r.end).map_or(&file_id, |(_, id)| id).clone();
+
+        let mut callee = content[site.byte_range()].to_string();
+        let target = match facts {
+            Some(f) => f.targets.get(&at).cloned().unwrap_or_else(|| super::scope::UNKNOWN.into()),
+            None => String::new(),
+        };
+        // `import { a as b }; b()` calls `a`.
+        if let Some(real) = super::scope::callee_of(&target) {
+            callee = real.to_string();
+        }
+        out.push(CallRef { caller_id, callee_name: callee, call_line: site.start_position().row + 1, target });
+    }
+    out
+}
+
+/// Last id segment of calls made outside any symbol.
+pub const FILE_SCOPE: &str = "<module>";
 
 fn collect_imports(
     path: &str,
@@ -440,50 +558,6 @@ fn collect_imports(
     }
 
     out
-}
-
-fn collect_calls(
-    content: &str,
-    src: &[u8],
-    root: Node,
-    query: &Query,
-    symbols: &[Symbol],
-) -> Vec<CallRef> {
-    let names = query.capture_names();
-    let mut cursor = QueryCursor::new();
-    let mut seen: HashSet<(String, String)> = HashSet::new();
-    let mut out = Vec::new();
-
-    let mut it = cursor.matches(query, root, src);
-    while let Some(m) = it.next() {
-        for cap in m.captures {
-            if names[cap.index as usize] != "callee" {
-                continue;
-            }
-            let callee = content[cap.node.byte_range()].to_string();
-            let line = cap.node.start_position().row + 1;
-            let Some(caller_id) = enclosing_symbol(symbols, line) else { continue };
-
-            // Dedup per (caller, callee) so a function that calls `clone` 50×
-            // produces one edge, not fifty.
-            if seen.insert((caller_id.clone(), callee.clone())) {
-                out.push(CallRef { caller_id, callee_name: callee, call_line: line });
-            }
-        }
-    }
-
-    out
-}
-
-/// The innermost defined symbol whose line span contains `line` (e.g. a method
-/// rather than its enclosing `impl`). Returns the symbol id.
-fn enclosing_symbol(symbols: &[Symbol], line: usize) -> Option<String> {
-    symbols
-        .iter()
-        .filter(|s| s.start_line <= line && line <= s.end_line)
-        // innermost = the one that starts latest
-        .max_by_key(|s| s.start_line)
-        .map(|s| s.id.clone())
 }
 
 /// Strip surrounding string/include delimiters from a captured module token.
@@ -692,7 +766,7 @@ mod tests {
         let p = parse(src);
         // the call to helper() is attributed to run (the method), not the impl
         let call = p.calls.iter().find(|c| c.callee_name == "helper").unwrap();
-        assert_eq!(call.caller_id, "src/x.rs::run");
+        assert_eq!(call.caller_id, "src/x.rs::S::run");
         assert_eq!(call.call_line, 4);
     }
 
@@ -713,7 +787,7 @@ mod tests {
         let p = parse_lang("import os\nfrom a.b import c\n\nclass Foo:\n    def bar(self):\n        helper()\n", "python");
         assert!(has(&p, "Foo", "class"));
         assert!(has(&p, "bar", "function"));
-        assert!(p.calls.iter().any(|c| c.callee_name == "helper" && c.caller_id == "src/x::bar"));
+        assert!(p.calls.iter().any(|c| c.callee_name == "helper" && c.caller_id == "src/x::Foo::bar"));
         assert!(p.imports.iter().any(|i| i.from_module == "os"));
         assert!(p.imports.iter().any(|i| i.from_module == "a.b"));
     }
