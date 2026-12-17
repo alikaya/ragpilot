@@ -295,7 +295,7 @@ pub fn extract_symbol(content: &str, language: &str) -> Option<String> {
             "pub trait ", "trait ", "impl ",
         ],
         "python" => &["async def ", "def ", "class "],
-        "javascript" | "typescript" => &[
+        "javascript" | "typescript" | "vue" => &[
             "export async function ", "export function ", "async function ", "function ", "export class ", "class ",
             "export const ", "const ",
         ],
@@ -330,8 +330,9 @@ pub fn file_language(extension: &str) -> &'static str {
     match extension {
         "rs" => "rust",
         "py" => "python",
-        "js" | "mjs" | "cjs" => "javascript",
+        "js" | "jsx" | "mjs" | "cjs" => "javascript",
         "ts" | "tsx" => "typescript",
+        "vue" => "vue",
         "go" => "go",
         "java" => "java",
         "c" | "h" => "c",

@@ -3,3 +3,6 @@
 (call_expression function: (field_expression field: (field_identifier) @callee))
 (call_expression function: (generic_function function: (identifier) @callee))
 (macro_invocation macro: (identifier) @callee)
+(call_expression function: (generic_function function: (scoped_identifier name: (identifier) @callee)))
+(call_expression function: (generic_function function: (field_expression field: (field_identifier) @callee)))
+(macro_invocation macro: (scoped_identifier name: (identifier) @callee))

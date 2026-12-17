@@ -20,7 +20,7 @@ Provides tools to AI agents — Claude Code, Codex, Cursor, VS Code, opencode, A
 
 - **Semantic search** — Vector-based code search with Qdrant + fastembed
 - **Symbol graph** — Function/struct/class definitions, import and call relationships
-- **Multi-language parsing** — Tree-sitter symbol & call extraction for Rust, Python, JavaScript, TypeScript, Go, Java, C, C++, C#, Ruby, PHP, Lua, GDScript, Godot shaders and QML (regex fallback for other languages); queries live in `queries/<lang>/*.scm` and can be overridden per project
+- **Multi-language parsing** — Tree-sitter symbol & call extraction for Rust, Python, JavaScript, TypeScript, Go, Java, C, C++, C#, Ruby, PHP, Lua, GDScript, Godot shaders, QML and Vue components (regex fallback for other languages); queries live in `queries/<lang>/*.scm` and can be overridden per project
 - **Impact analysis** — Show which files would be affected before refactoring
 - **Context bundling** — Complete context in a single call with token budgeting
 - **Incremental indexing** — Re-index only changed files
@@ -487,6 +487,9 @@ src/
     mod.rs             Symbol/import/call data structures
     regex_parser.rs    Language-specific regex parser (fallback)
     tree_sitter_parser.rs  Multi-language tree-sitter parser (tags.scm engine, 11 languages)
+    scope.rs           Scopes, imports and types of Python / TypeScript / JavaScript files
+    rust_scope.rs      The same for Rust: modules, crates, traits, macro arguments
+    vue.rs             Vue components (.vue) read as TypeScript, template included
   embedder/
     mod.rs             Embedder trait + factory
     local.rs           fastembed wrapper
@@ -496,6 +499,8 @@ src/
     qdrant.rs          Qdrant implementation
     sqlite.rs          SQLite schema and connection manager
     symbol_graph.rs    Symbol graph store
+    resolver.rs        Which definition a call reaches
+    rust_std.rs        What Option, Vec, Arc, Mutex … do to the type inside
     project_tree.rs    Project tree store
     impact_index.rs    Reverse dependency store
   mcp/
@@ -511,6 +516,7 @@ src/
       review.rs        review_semantic_diff
 queries/               Per-language tree-sitter queries (.scm) — embedded, overridable per project
 benchmark/             Reproducible performance / token-efficiency harness (run_benchmark.sh)
+  call_accuracy/       Reported callers checked against the TypeScript compiler, pyright and rust-analyzer (run.sh)
 ```
 
 > **Note on tool names:** MCP tools use underscores (e.g. `rag_search`), not dots. Some clients (Antigravity/Gemini, Copilot, Cursor) reject or silently drop names containing dots. Legacy dotted names are still accepted by the dispatcher for backward compatibility.

@@ -33,12 +33,40 @@ impl SqliteStore {
     fn init_schema(&self) -> Result<()> {
         let conn = self.conn()?;
         conn.execute_batch(SCHEMA)?;
+        conn.execute_batch(GRAPH_SCHEMA)?;
+
+        // Databases written before 0.12 lack these columns. Their rows are
+        // kept (and matched by name) until the next refresh replaces them.
+        let lacks = |table: &str, column: &str| conn.query_row(
+            "SELECT NOT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+            [table, column], |r| r.get::<_, bool>(0),
+        );
+        if lacks("symbols", "container")? {
+            conn.execute_batch("ALTER TABLE symbols ADD COLUMN container TEXT NOT NULL DEFAULT ''")?;
+        }
+        if lacks("symbol_calls", "target")? {
+            // `target` is part of the key, so the table has to be rebuilt.
+            conn.execute_batch(&format!(
+                "BEGIN IMMEDIATE;
+                 ALTER TABLE symbol_calls RENAME TO symbol_calls_old;
+                 {GRAPH_SCHEMA}
+                 INSERT INTO symbol_calls (caller_id, callee_name, call_line)
+                     SELECT caller_id, callee_name, call_line FROM symbol_calls_old;
+                 DROP TABLE symbol_calls_old;
+                 {GRAPH_SCHEMA}
+                 COMMIT;"))?;
+        }
         Ok(())
     }
 }
 
-const SCHEMA: &str = "
--- SymbolGraph
+/// Version of what the parser writes into the symbol graph, kept in
+/// `PRAGMA user_version`. Raise it when a parser change makes the rows of
+/// unchanged files worth recomputing: the next index run then re-parses every
+/// file, without embedding anything again.
+pub const GRAPH_VERSION: i64 = 2;
+
+const GRAPH_SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS symbols (
     id          TEXT PRIMARY KEY,
     path        TEXT NOT NULL,
@@ -46,17 +74,21 @@ CREATE TABLE IF NOT EXISTS symbols (
     kind        TEXT NOT NULL,
     start_line  INTEGER NOT NULL DEFAULT 1,
     end_line    INTEGER NOT NULL DEFAULT 1,
-    updated_at  TEXT NOT NULL DEFAULT (datetime('now'))
+    updated_at  TEXT NOT NULL DEFAULT (datetime('now')),
+    container   TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_symbols_name ON symbols(name);
 CREATE INDEX IF NOT EXISTS idx_symbols_path ON symbols(path);
 
+-- Where callee_name comes from is described by target (parser/scope.rs).
 CREATE TABLE IF NOT EXISTS symbol_calls (
     caller_id   TEXT NOT NULL,
     callee_name TEXT NOT NULL,
     call_line   INTEGER NOT NULL DEFAULT 0,
-    PRIMARY KEY (caller_id, callee_name, call_line)
+    target      TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (caller_id, callee_name, call_line, target)
 );
+CREATE INDEX IF NOT EXISTS idx_calls_callee ON symbol_calls(callee_name);
 
 CREATE TABLE IF NOT EXISTS symbol_imports (
     importer    TEXT NOT NULL,
@@ -66,6 +98,22 @@ CREATE TABLE IF NOT EXISTS symbol_imports (
 );
 CREATE INDEX IF NOT EXISTS idx_imports_module ON symbol_imports(from_module);
 
+-- What a file contributes to call resolution. kind: 'import' | 'type' | 'base';
+-- subject is a local name for imports, a symbol id otherwise. leaf is the last
+-- name in target, to find what a definition is renamed to.
+CREATE TABLE IF NOT EXISTS symbol_facts (
+    path        TEXT NOT NULL,
+    kind        TEXT NOT NULL,
+    subject     TEXT NOT NULL,
+    target      TEXT NOT NULL,
+    leaf        TEXT NOT NULL,
+    PRIMARY KEY (path, kind, subject, target)
+);
+CREATE INDEX IF NOT EXISTS idx_facts_subject ON symbol_facts(kind, subject);
+CREATE INDEX IF NOT EXISTS idx_facts_leaf ON symbol_facts(kind, leaf);
+";
+
+const SCHEMA: &str = "
 -- ProjectTree
 CREATE TABLE IF NOT EXISTS tree_nodes (
     path        TEXT PRIMARY KEY,

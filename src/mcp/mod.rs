@@ -210,6 +210,16 @@ async fn build_context(root: &std::path::Path) -> anyhow::Result<Arc<McpContext>
         Arc::clone(&impact_index),
     ));
 
+    // After an upgrade the stored symbol graph may predate this parser.
+    {
+        let orch = Arc::clone(&orchestrator);
+        tokio::spawn(async move {
+            if let Err(e) = orch.refresh_graph().await {
+                tracing::warn!("symbol graph refresh: {e}");
+            }
+        });
+    }
+
     // Start file watcher if enabled
     if config.watcher.enabled {
         let orch = Arc::clone(&orchestrator);

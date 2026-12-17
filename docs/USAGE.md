@@ -410,14 +410,27 @@ Finds where a symbol (function, struct, class, etc.) is defined and returns call
       { "symbol": "md5::compute", "line": 221 }
     ],
     "called_by":  [
-      { "symbol": "reindex_file", "path": "src/orchestrator.rs", "line": 80 },
+      { "symbol": "reindex_file", "path": "src/orchestrator.rs", "line": 80, "more_lines": [91] },
       { "symbol": "process_file", "path": "src/orchestrator.rs", "line": 67 }
     ]
   }
 ]
 ```
 
-If multiple symbols share the same name (overloads/different files), all are listed.
+If multiple symbols share the same name (overloads, methods of different classes, different files), all are listed, each with its own callers. A method also carries its `class`.
+
+**Certain and possible callers.** `called_by` holds calls that resolve to this very definition. A call of the same name whose receiver could not be worked out — `x.get()` where nothing says what `x` is — goes to `possible_callers` instead; check those before relying on them. The field is absent when there are none, and lists at most 30 callers (`possible_callers_omitted` counts the rest).
+
+| Language | How a call is matched to a definition |
+|---|---|
+| Python, TypeScript, JavaScript | Scopes, imports and re-exports, classes and inheritance, type annotations, and types evident from the code (`x = Foo()`), functions returned in an object |
+| Vue (`.vue`) | As TypeScript, for the script and the template: `{{ f() }}`, `:a="f()"`, `@click="save"`. A tag is a call of the component it names; the component is the symbol named after the file |
+| Rust | Modules and crates of the workspace, `use` and re-exports, `impl` blocks, traits, fields and return types, through `Option`, `Vec`, `Arc`, `Mutex` and the like, closures and macro arguments |
+| All others | By name: certain when the project has one definition of that name, possible when it has several |
+
+This is not a compiler. Types that only inference through library code would reveal, such as the parameter of a callback, stay unknown, and Python calls made by the language itself (`with`, operators, decorators applied without a call) are not recorded. A call with a method on a base class type, or on a Rust trait, may run an override, so it is a possible caller of the override. Rust methods that several implementations of one generic trait define (`From<A>`, `From<B>`) and `#[cfg]` variants are told apart by neither, so their callers are possible. Vue components registered globally or imported by a build plugin are possible callers too.
+
+A caller outside any function — module level, or an anonymous callback such as a test body — is shown as `<module>`.
 
 ---
 
@@ -478,9 +491,8 @@ Calculates which files and symbols would be affected when the given symbols or f
     "src/store/qdrant.rs"
   ],
   "affected_symbols": [
-    { "symbol": "search",       "kind": "function", "path": "src/mcp/tools/rag.rs",     "start_line": 71 },
-    { "symbol": "bundle",       "kind": "function", "path": "src/mcp/tools/context.rs", "start_line": 24 },
-    { "symbol": "reindex_file", "kind": "function", "path": "src/orchestrator.rs",      "start_line": 95 }
+    { "symbol": "reindex_file", "path": "src/orchestrator.rs", "call_line": 95,  "distance": 1, "via": "upsert" },
+    { "symbol": "process_file", "path": "src/orchestrator.rs", "call_line": 67,  "distance": 2, "via": "reindex_file" }
   ],
   "breaking_signals": [
     "Changing 'VectorStore' in src/store/mod.rs may break 4 dependent file(s)"
@@ -488,7 +500,7 @@ Calculates which files and symbols would be affected when the given symbols or f
 }
 ```
 
-`breaking_signals` indicates that modifying public APIs (functions, structs, traits) could break dependent files.
+`breaking_signals` indicates that modifying public APIs (functions, structs, traits) could break dependent files. Only certain callers are followed (see [`nav_symbol_resolve`](#navsymbol_resolve)); when there are possible ones too, a signal says how many.
 
 ---
 

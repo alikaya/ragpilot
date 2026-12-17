@@ -1,0 +1,5 @@
+{
+  "private": true,
+  "description": "Compilers that say where every call really goes",
+  "dependencies": { "@volar/typescript": "2.4.34", "@vue/language-core": "3.4.3", "pyright": "1.1.414", "typescript": "5.9.3", "vue": "3.5.47" }
+}

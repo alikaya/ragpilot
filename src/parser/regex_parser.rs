@@ -43,6 +43,7 @@ fn extract_symbols(path: &str, content: &str, language: &str) -> Vec<Symbol> {
                         kind: kind.to_string(),
                         start_line: line_no + 1,
                         end_line:   line_no + 1, // estimated; refined below
+                        container:  String::new(),
                     });
                 }
             }
@@ -252,6 +253,7 @@ fn extract_calls(path: &str, content: &str, symbols: &[Symbol]) -> Vec<CallRef> 
                         caller_id:   caller.to_string(),
                         callee_name: callee.to_string(),
                         call_line:   lno,
+                        target:      String::new(),
                     });
                 }
             }
