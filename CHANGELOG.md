@@ -6,6 +6,8 @@ All notable changes to **ragpilot** are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.12.0] — 2026-12-17
+
 ### Changed
 - **Callers are resolved, not matched by name.** `nav_symbol_resolve`,
   `nav_call_graph`, `impact_analyze` and `review_semantic_diff` used to report
