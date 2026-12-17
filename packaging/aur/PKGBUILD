@@ -16,7 +16,7 @@ optdepends=('qdrant: vector database the index is stored in (or run qdrant in Do
             'claude-code: compiler engine for the second brain')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
 # Filled in by `updpkgsums` once the v$pkgver tag is on GitHub.
-sha256sums=('SKIP')
+sha256sums=('898f745f2c7b9f18c0fa1cce15e707bd05e8c17ee8cd9bf0976797be4a5cccc1')
 
 prepare() {
   cd "$pkgname-$pkgver"
