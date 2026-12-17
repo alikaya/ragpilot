@@ -6,7 +6,7 @@ All notable changes to **ragpilot** are documented here. The format is based on
 
 ## [Unreleased]
 
-## [0.12.1] — 2026-12-17
+## [0.12.1] — 2026-12-18
 
 ### Fixed
 - **Callers that import the project by its own name were dropped.** Tests,
