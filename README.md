@@ -74,7 +74,8 @@ docker run -d -p 6334:6334 qdrant/qdrant
 
 ### Ubuntu 22.04+ / Debian (prebuilt binary)
 
-No Rust toolchain, no compile. Download the tarball for your release and:
+No Rust toolchain, no compile. Download the tarball from the
+[latest release](https://github.com/alikaya/ragpilot/releases/latest) and:
 
 ```bash
 tar -xzf ragpilot-0.12.0-x86_64-linux-gnu.tar.gz
@@ -113,8 +114,13 @@ Builds from the release tag. Qdrant is an optional dependency — install the
 ### From crates.io
 
 ```bash
-cargo install ragpilot
+LIBONNXRUNTIME_NO_PKG_CONFIG=1 cargo install ragpilot
 ```
+
+The variable makes the build embed its own ONNX Runtime. Without it, a system
+`onnxruntime` is linked when one is installed, and ragpilot stops starting if
+that package is later removed. If you have none installed, plain
+`cargo install ragpilot` gives the same result.
 
 ### From source
 
