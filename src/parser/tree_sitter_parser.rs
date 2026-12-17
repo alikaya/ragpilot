@@ -28,11 +28,13 @@
 //! records where each callee comes from, so the symbol graph can tell calls to
 //! same-named definitions apart. Other languages are matched by name only.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::OnceLock;
 
 use streaming_iterator::StreamingIterator;
+use regex::Regex;
 use tree_sitter::{Language, Node, Parser as TsParser, Query, QueryCursor};
 
 use super::{CallRef, Import, ParsedFile, Parser, RegexParser, Symbol, SymbolDetail};
@@ -61,6 +63,25 @@ impl TreeSitterParser {
 
 impl Parser for TreeSitterParser {
     fn parse(&self, path: &str, content: &str, language: &str) -> ParsedFile {
+        if path == "Cargo.toml" || path.ends_with("/Cargo.toml") {
+            let facts = super::rust_scope::manifest(path, content);
+            return ParsedFile { path: path.to_string(), facts, ..ParsedFile::default() };
+        }
+        if language == "vue" {
+            let mut script = super::vue::as_script(content);
+            script.text = without_import_types(&script.text).into_owned();
+            let spec = self.overrides.get("typescript").or_else(|| lang_spec("typescript"));
+            let parsed = spec.and_then(|spec| parse_with(spec, "typescript", path, &script.text, Some("component")));
+            return match parsed {
+                Some(mut parsed) => {
+                    super::vue::finish(&script, content, &mut parsed);
+                    parsed
+                }
+                None => ParsedFile { path: path.to_string(), ..ParsedFile::default() },
+            };
+        }
+        let readable = if language == "typescript" { without_import_types(content) } else { content.into() };
+        let content = readable.as_ref();
         let spec = self.overrides.get(language).or_else(|| lang_spec(language));
         // In QML the file is the component: services/Audio.qml is used as
         // `Audio`, never through an import of the file. Giving the file a
@@ -73,6 +94,18 @@ impl Parser for TreeSitterParser {
         }
         self.fallback.parse(path, content, language)
     }
+}
+
+/// The grammar cannot read `load<typeof import('./x')>()` and loses the rest of
+/// the file over it; a name of the same length stands in for the type.
+fn without_import_types(src: &str) -> Cow<'_, str> {
+    static IMPORT_TYPE: OnceLock<Regex> = OnceLock::new();
+    let re = IMPORT_TYPE.get_or_init(|| Regex::new(r#"(\btypeof\s+import)(\(\s*(?:'[^'\n]*'|"[^"\n]*")\s*\))"#).expect("constant pattern"));
+    re.replace_all(src, |m: &regex::Captures| {
+        // Line breaks inside the parentheses would move what follows.
+        let name: String = m[2].bytes().map(|b| if b == b'\n' { '\n' } else { '_' }).collect();
+        format!("{}{name}", &m[1])
+    })
 }
 
 // ─── Engine ──────────────────────────────────────────────────────────────────
@@ -266,9 +299,27 @@ fn parse_with(
     let root = tree.root_node();
     let src = content.as_bytes();
 
+    // Calls are read from a tree in which macro arguments are expressions.
+    let exposed = if language == "rust" {
+        super::rust_scope::expose_macro_arguments(&mut parser, &tree, content)
+    } else {
+        None
+    };
+    let (call_root, call_src) = match &exposed {
+        Some((tree, text)) => (tree.root_node(), text.as_str()),
+        None => (root, content),
+    };
+
     let (defs, sites) = match &spec.extractor {
         Extractor::Bespoke { symbols, calls } => {
-            (collect_definitions(content, src, root, symbols), collect_call_sites(src, root, calls))
+            let mut sites = collect_call_sites(call_src.as_bytes(), call_root, calls);
+            if exposed.is_some() {
+                // `name_(…)` stands for `name!(…)`.
+                let is_macro = |n: &Node| src.get(n.end_byte() - 1) == Some(&b'!');
+                sites.retain(|n| !is_macro(n));
+                sites.extend(collect_call_sites(src, root, calls).into_iter().filter(|n| src.get(n.end_byte()) == Some(&b'!')));
+            }
+            (collect_definitions(content, src, root, symbols), sites)
         }
         Extractor::Tags(q) => collect_from_tags(content, src, root, q),
     };
@@ -280,7 +331,11 @@ fn parse_with(
     let relative: HashMap<usize, String> = ids.iter()
         .map(|(range, id)| (range.start, id[path.len() + 2..].to_string()))
         .collect();
-    let facts = super::scope::analyze(language, root, content, &relative);
+    let mut facts = super::scope::analyze(language, call_root, call_src, &relative);
+    if let (Some(facts), "rust") = (&mut facts, language) {
+        let macros = sites.iter().filter(|s| src.get(s.end_byte()) == Some(&b'!') && src.get(s.end_byte() + 1) != Some(&b'='));
+        facts.targets.extend(macros.map(|s| (s.start_byte(), super::rust_scope::MACRO.to_string())));
+    }
     let calls = link_calls(path, content, &sites, &ids, &symbols, file_symbol.is_some(), facts.as_ref());
     let imports = collect_imports(path, content, src, root, spec.uses.as_ref());
 
@@ -433,11 +488,26 @@ fn name_symbols(path: &str, mut defs: Vec<Definition>) -> (Vec<Symbol>, Ids) {
         stack.push(i);
     }
 
+    // All `impl X` blocks are one scope: their methods share a prefix.
+    let mut blocks: HashMap<(Option<usize>, &str), usize> = HashMap::new();
+    let mut scope_of: Vec<Option<usize>> = Vec::with_capacity(defs.len());
+    for i in 0..defs.len() {
+        let scope = parents[i].map(|p| match defs[p].kind.as_str() {
+            "impl" => *blocks.entry((scope_of[p], defs[p].name.as_str())).or_insert(p),
+            _ => p,
+        });
+        scope_of.push(scope);
+    }
+
     let depth = |i: usize| std::iter::successors(defs[i].node.parent(), |n| n.parent()).count();
     let mut principal: HashMap<(Option<usize>, &str), usize> = HashMap::new();
     for (i, d) in defs.iter().enumerate() {
-        principal.entry((parents[i], d.name.as_str()))
-            .and_modify(|best| if depth(i) <= depth(*best) { *best = i })
+        principal.entry((scope_of[i], d.name.as_str()))
+            .and_modify(|best| {
+                // An `impl` block is not what the name stands for.
+                let rank = |i: usize| (defs[i].kind == "impl", depth(i));
+                if rank(i) <= rank(*best) { *best = i }
+            })
             .or_insert(i);
     }
 
@@ -451,7 +521,7 @@ fn name_symbols(path: &str, mut defs: Vec<Definition>) -> (Vec<Symbol>, Ids) {
         let prefix = parents[i].map_or(path, |p| prefixes[p].as_str());
         let start = d.node.start_position().row + 1;
         let plain = format!("{prefix}::{}", d.name);
-        let id = if principal[&(parents[i], d.name.as_str())] == i {
+        let id = if principal[&(scope_of[i], d.name.as_str())] == i {
             plain.clone()
         } else {
             format!("{prefix}::L{start}::{}", d.name)
@@ -984,6 +1054,17 @@ mod tests {
         // Instantiating a component is a use of it; ids are not.
         assert!(edges.iter().any(|(_, c)| *c == "StyledSlider"), "got {edges:?}");
         assert!(!edges.iter().any(|(_, c)| *c == "root" || *c == "slider"));
+    }
+
+    /// Running out of stack would abort the process, so it has to be avoided.
+    #[test]
+    fn deeply_nested_files_are_survived() {
+        let nested = |open: &str, close: &str| format!("{}1{}", open.repeat(20_000), close.repeat(20_000));
+        parse_lang(&format!("x = {}", nested("(", ")")), "python");
+        parse_lang(&format!("let x = {};", nested("[", "]")), "typescript");
+        parse_lang(&format!("fn f() {{ let x = {}; }}", nested("(", ")")), "rust");
+        parse_lang(&format!("fn f() {{ v!({}); }}", nested("(", ")")), "rust");
+        parse_lang(&format!("<template>{}</template>", "<p>".repeat(20_000)), "vue");
     }
 
     #[test]

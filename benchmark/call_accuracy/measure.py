@@ -53,6 +53,9 @@ def percent(part, whole):
 print(f"{'':12}{'':8}{'precision':>10}{'recall':>9}{'with possible':>15}")
 for project in args[2:]:
     definitions = json.load(open(f"{work}/truth/{project}.json"))
+    # Files the compiler did not load (other platforms, disabled features).
+    loaded = f"{work}/truth/{project}.json.files"
+    loaded = set(json.load(open(loaded))) if os.path.exists(loaded) else None
     server = Server(f"{work}/repos/{project}")
     defined = collections.Counter(d["name"] for d in definitions)
     answers, examples, not_found = {}, [], 0
@@ -65,6 +68,8 @@ for project in args[2:]:
         not_found += entry is None
         certain = {c["path"] for c in (entry or {}).get("called_by", [])}
         possible = {c["path"] for c in (entry or {}).get("possible_callers", [])}
+        if loaded is not None:
+            certain, possible = certain & loaded, possible & loaded
         real = {c["path"] for c in d["calls"]}
         for group in ("all", "unique" if defined[d["name"]] == 1 else "shared"):
             totals[group].update(right=len(certain & real), listed=len(certain), real=len(real),

@@ -423,10 +423,12 @@ If multiple symbols share the same name (overloads, methods of different classes
 
 | Language | How a call is matched to a definition |
 |---|---|
-| Python, TypeScript, JavaScript | Scopes, imports and re-exports, classes and inheritance, type annotations, and types evident from the code (`x = Foo()`) |
+| Python, TypeScript, JavaScript | Scopes, imports and re-exports, classes and inheritance, type annotations, and types evident from the code (`x = Foo()`), functions returned in an object |
+| Vue (`.vue`) | As TypeScript, for the script and the template: `{{ f() }}`, `:a="f()"`, `@click="save"`. A tag is a call of the component it names; the component is the symbol named after the file |
+| Rust | Modules and crates of the workspace, `use` and re-exports, `impl` blocks, traits, fields and return types, through `Option`, `Vec`, `Arc`, `Mutex` and the like, closures and macro arguments |
 | All others | By name: certain when the project has one definition of that name, possible when it has several |
 
-This is not a compiler. Types that only inference through library code would reveal, such as the parameter of a callback, stay unknown, and Python calls made by the language itself (`with`, operators, decorators applied without a call) are not recorded. A call with a method on a base class type may run an override, so it is a possible caller of the override.
+This is not a compiler. Types that only inference through library code would reveal, such as the parameter of a callback, stay unknown, and Python calls made by the language itself (`with`, operators, decorators applied without a call) are not recorded. A call with a method on a base class type, or on a Rust trait, may run an override, so it is a possible caller of the override. Rust methods that several implementations of one generic trait define (`From<A>`, `From<B>`) and `#[cfg]` variants are told apart by neither, so their callers are possible. Vue components registered globally or imported by a build plugin are possible callers too.
 
 A caller outside any function — module level, or an anonymous callback such as a test body — is shown as `<module>`.
 

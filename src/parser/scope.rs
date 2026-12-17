@@ -1,4 +1,5 @@
-//! Lexical scope analysis for Python and JavaScript/TypeScript.
+//! Lexical scope analysis for Python and JavaScript/TypeScript, and the facts
+//! shared with Rust ([`super::rust_scope`]).
 //!
 //! The tag queries say *where* a call is and what name it uses. That is not
 //! enough to know which definition it reaches: `headers.get()` and
@@ -62,25 +63,59 @@ pub struct ScopeFacts {
     pub types: Vec<(String, String)>,
     /// Base classes and implemented interfaces: `(class, target of the base)`.
     pub bases: Vec<(String, String)>,
+    /// Rust `impl` blocks of a type defined elsewhere: `(id the methods are
+    /// under, target of the type)`.
+    pub impls: Vec<(String, String)>,
+    /// Crate this manifest builds: `(name, path of its root file)`.
+    pub crates: Vec<(String, String)>,
 }
 
 /// `ids` maps the start byte of each definition node to its file-relative id.
 pub fn analyze(language: &str, root: Node, src: &str, ids: &HashMap<usize, String>) -> Option<ScopeFacts> {
-    let python = match language {
-        "python" => true,
-        "javascript" | "typescript" => false,
+    let walk: fn(Node, &str, &HashMap<usize, String>) -> ScopeFacts = match language {
+        "python" => |r, s, i| walk(true, r, s, i),
+        "javascript" | "typescript" => |r, s, i| walk(false, r, s, i),
+        "rust" => super::rust_scope::walk,
         _ => return None,
     };
-    // The walk recurses with the nesting of the source; generated files nest
-    // far deeper than a worker thread's stack allows.
+    if deeper_than(root, MAX_NESTING) {
+        return None;
+    }
+    // The walk recurses with the nesting of the source, more deeply than a
+    // worker thread's stack allows.
     std::thread::scope(|s| {
         std::thread::Builder::new()
             .stack_size(64 * 1024 * 1024)
-            .spawn_scoped(s, || walk(python, root, src, ids))
+            .spawn_scoped(s, || walk(root, src, ids))
             .ok()?
             .join()
             .ok()
     })
+}
+
+/// Files nested deeper than this (minified bundles, generated tables, hostile
+/// input) are matched by name only: running out of stack would take the whole
+/// process down.
+const MAX_NESTING: usize = 2000;
+
+fn deeper_than(root: Node, limit: usize) -> bool {
+    let mut cursor = root.walk();
+    let mut depth = 0;
+    loop {
+        if cursor.goto_first_child() {
+            depth += 1;
+            if depth > limit {
+                return true;
+            }
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return false;
+            }
+            depth -= 1;
+        }
+    }
 }
 
 fn walk(python: bool, root: Node, src: &str, ids: &HashMap<usize, String>) -> ScopeFacts {
@@ -141,7 +176,7 @@ fn external() -> Option<String> {
 }
 
 /// `target` extended by one member access.
-fn member(target: Option<String>, name: &str) -> Option<String> {
+pub(super) fn member(target: Option<String>, name: &str) -> Option<String> {
     let t = target?;
     if t == EXTERNAL {
         return Some(t);
@@ -152,7 +187,15 @@ fn member(target: Option<String>, name: &str) -> Option<String> {
     })
 }
 
-fn children<'t>(n: Node<'t>) -> Vec<Node<'t>> {
+/// The source of the first `import("…")` in an expression.
+fn imported_by(n: Node) -> Option<Node> {
+    if n.kind() == "call_expression" && n.child_by_field_name("function").is_some_and(|f| f.kind() == "import") {
+        return n.child_by_field_name("arguments").and_then(|a| children(a).into_iter().next()).filter(|s| s.kind() == "string");
+    }
+    children(n).into_iter().find_map(imported_by)
+}
+
+pub(super) fn children<'t>(n: Node<'t>) -> Vec<Node<'t>> {
     let mut c = n.walk();
     n.named_children(&mut c).collect()
 }
@@ -248,7 +291,8 @@ impl<'a> Walker<'a> {
         if f.kind() == ident {
             let name = self.text(f);
             let target = match self.lookup(name) {
-                Some(b) if b.callable => b.target.clone().unwrap_or_else(|| EXTERNAL.into()),
+                // `const { save } = something()` may well be our `save`.
+                Some(b) if b.callable => b.target.clone().unwrap_or_else(|| if self.python { EXTERNAL } else { OPEN }.into()),
                 Some(_) => EXTERNAL.into(),
                 None if self.python && !self.wildcard => EXTERNAL.into(),
                 None => OPEN.into(),
@@ -277,10 +321,12 @@ impl<'a> Walker<'a> {
             }
         }
         let seen = self.returns.pop().expect("pushed above");
-        let ty = declared.unwrap_or_else(|| {
-            let first = seen.first()?.clone()?;
-            seen.iter().all(|t| t.as_ref() == Some(&first)).then_some(first)
-        });
+        let returned = seen.first().cloned().flatten().filter(|first| seen.iter().all(|t| t.as_ref() == Some(first)));
+        let ty = match declared {
+            // An object says more than the interface it is returned as.
+            Some(ty) if !returned.as_ref().is_some_and(|t| t.starts_with("@(")) => ty,
+            _ => returned,
+        };
         self.type_fact(id, &ty);
     }
 
@@ -804,6 +850,24 @@ impl<'a> Walker<'a> {
     fn js_declarator(&mut self, d: Node) {
         let Some(name) = d.child_by_field_name("name") else { return };
         let value = d.child_by_field_name("value");
+        if name.kind() == "array_pattern" {
+            // `const [{ a }, { b }] = await Promise.all([import("a"), import("b")])`
+            let values = value.map(|v| self.js_elements(v)).unwrap_or_default();
+            let mut i = 0;
+            for p in name.children(&mut name.walk()) {
+                // Counted by commas: `const [, second] = …` has a gap.
+                i += usize::from(p.kind() == ",");
+                if !p.is_named() { continue }
+                match (p.kind(), values.get(i)) {
+                    ("identifier", None) => self.bind_unknown(p),
+                    (_, v) => {
+                        let ty = v.and_then(|v| self.js_eval(*v));
+                        self.js_pattern(p, ty);
+                    }
+                }
+            }
+            return;
+        }
         if name.kind() != "identifier" {
             // `const { a, b: c } = expr` — each name is a member of `expr`.
             let ty = value.and_then(|v| self.js_eval(v));
@@ -826,6 +890,19 @@ impl<'a> Walker<'a> {
         self.bind(text, ty.clone(), alias || module);
         if self.scopes.len() == 1 {
             self.type_fact(Some(text.to_string()), &ty);
+        }
+    }
+
+    /// The elements of an array literal, also when awaited together.
+    fn js_elements<'t>(&self, n: Node<'t>) -> Vec<Node<'t>> {
+        match n.kind() {
+            "array" => children(n),
+            "await_expression" | "parenthesized_expression" => children(n).first().map(|c| self.js_elements(*c)).unwrap_or_default(),
+            "call_expression" if n.child_by_field_name("function").is_some_and(|f| self.text(f) == "Promise.all") => {
+                n.child_by_field_name("arguments").and_then(|a| children(a).into_iter().next())
+                    .filter(|a| a.kind() == "array").map(children).unwrap_or_default()
+            }
+            _ => Vec::new(),
         }
     }
 
@@ -1001,12 +1078,19 @@ impl<'a> Walker<'a> {
                     let args = children(n.child_by_field_name("arguments")?);
                     return args.first().filter(|a| a.kind() == "string").and_then(|a| self.js_module(*a));
                 }
+                if f.kind() == "identifier" && SAME_OBJECT.contains(&self.text(f)) {
+                    return self.js_eval(*children(n.child_by_field_name("arguments")?).first()?);
+                }
+                if f.kind() == "identifier" && self.text(f) == "defineAsyncComponent" {
+                    return imported_by(n).and_then(|source| self.js_module(source)).map(|m| format!("{m}|default"));
+                }
                 if f.kind() == "identifier" && self.lookup(self.text(f)).is_some_and(|b| !b.callable) {
                     return None;
                 }
                 self.js_eval(f)
             }
             "new_expression" => self.js_eval(n.child_by_field_name("constructor")?),
+            "object" => Some(self.js_object(n)),
             "await_expression" | "parenthesized_expression" | "non_null_expression" => self.js_eval(*children(n).first()?),
             "as_expression" | "satisfies_expression" => {
                 let kids = children(n);
@@ -1028,6 +1112,41 @@ impl<'a> Walker<'a> {
             "string" | "template_string" | "number" | "array" | "regex" | "true" | "false" => external(),
             _ => None,
         }
+    }
+
+    /// An object literal is a type of its own, named after its position. Its
+    /// functions are recorded as `(12)::save`, other properties as `(12)::=user`.
+    fn js_object(&mut self, n: Node) -> String {
+        let id = format!("({})", n.start_byte());
+        for p in children(n) {
+            let (name, function, value) = match p.kind() {
+                "shorthand_property_identifier" => {
+                    let b = self.lookup(self.text(p)).cloned();
+                    let function = b.as_ref().is_some_and(|b| b.callable);
+                    (self.text(p), function, b.and_then(|b| b.target))
+                }
+                "method_definition" => {
+                    let Some(name) = p.child_by_field_name("name") else { continue };
+                    (self.text(name), true, self.local(p))
+                }
+                "pair" => {
+                    let (Some(k), Some(v)) = (p.child_by_field_name("key"), p.child_by_field_name("value")) else { continue };
+                    if k.kind() != "property_identifier" { continue }
+                    match v.kind() {
+                        "arrow_function" | "function_expression" => (self.text(k), true, self.local(p)),
+                        "identifier" => {
+                            let function = self.lookup(self.text(v)).is_some_and(|b| b.callable);
+                            (self.text(k), function, self.js_eval(v))
+                        }
+                        _ => (self.text(k), false, self.js_eval(v)),
+                    }
+                }
+                _ => continue,
+            };
+            let owner = format!("{id}::{}{name}", if function { "" } else { "=" });
+            self.type_fact(Some(owner), &Some(value.unwrap_or_else(|| UNKNOWN.into())));
+        }
+        format!("@{id}")
     }
 
     /// Target of a type annotation.
@@ -1070,6 +1189,12 @@ impl<'a> Walker<'a> {
         }
     }
 }
+
+/// Vue functions whose result is used like their argument.
+const SAME_OBJECT: &[&str] = &[
+    "reactive", "shallowReactive", "readonly", "shallowReadonly", "markRaw", "toRaw", "toRefs", "createSharedComposable",
+    "createGlobalState",
+];
 
 /// Receivers that are never a project object unless the file binds the name.
 const JS_GLOBALS: &[&str] = &[

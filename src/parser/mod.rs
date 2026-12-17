@@ -1,8 +1,10 @@
 use serde::{Deserialize, Serialize};
 
 pub mod regex_parser;
+pub mod rust_scope;
 pub mod scope;
 pub mod tree_sitter_parser;
+pub mod vue;
 pub use regex_parser::RegexParser;
 pub use tree_sitter_parser::TreeSitterParser;
 

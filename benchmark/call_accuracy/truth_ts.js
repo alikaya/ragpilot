@@ -29,7 +29,14 @@ function visitC(n) {
     let e = n.expression || n.tag; while (ts.isParenthesizedExpression(e) || ts.isNonNullExpression(e)) e = e.expression;
     const id = ts.isIdentifier(e) ? e : ts.isPropertyAccessExpression(e) ? e.name : null;
     if (id) {
-      const ds = declsOf(id).filter(d => inProj.has(d.getSourceFile().fileName));
+      let ds = declsOf(id).filter(d => inProj.has(d.getSourceFile().fileName));
+      if (!ds.some(d => d.name && defs[key(d)])) {
+        // `const { save } = useForm()`: the name is declared here, the function
+        // it stands for is the one the compiler takes the signature from.
+        let d = (ck.getResolvedSignature(n) || {}).declaration;
+        if (d && (ts.isArrowFunction(d) || ts.isFunctionExpression(d)) && ts.isVariableDeclaration(d.parent)) d = d.parent;
+        if (d && d.name && inProj.has(d.getSourceFile().fileName)) ds = [d];
+      }
       const sf = n.getSourceFile(), line = sf.getLineAndCharacterOfPosition(id.getStart()).line + 1;
       const seen = new Set();
       for (const d of ds) { if (!d.name) continue; const k = key(d); if (seen.has(k)) continue; seen.add(k);

@@ -10,3 +10,8 @@
 (macro_definition name: (identifier)     @name) @macro
 (impl_item       type: (type_identifier) @name) @impl
 (impl_item       type: (generic_type type: (type_identifier) @name)) @impl
+(function_signature_item name: (identifier) @name) @function
+(impl_item       type: (scoped_type_identifier name: (type_identifier) @name)) @impl
+(impl_item       type: (generic_type type: (scoped_type_identifier name: (type_identifier) @name))) @impl
+(impl_item       type: (reference_type type: (type_identifier) @name)) @impl
+(impl_item       type: (reference_type type: (generic_type type: (type_identifier) @name))) @impl

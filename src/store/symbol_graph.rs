@@ -138,6 +138,12 @@ impl SymbolGraphStore {
             for (class, target) in &parsed.facts.bases {
                 fact("base", format!("{path}::{class}"), target)?;
             }
+            for (id, target) in &parsed.facts.impls {
+                fact("impl", format!("{path}::{id}"), target)?;
+            }
+            for (name, file) in &parsed.facts.crates {
+                fact("crate", name.clone(), file)?;
+            }
 
             tx.commit()?;
             Ok(())
@@ -383,7 +389,9 @@ mod tests {
                 "py" => "python",
                 "ts" => "typescript",
                 "js" => "javascript",
-                "rs" => "rust",
+                "rs" | "toml" => "rust",
+                "vue" => "vue",
+                "go" => "go",
                 other => panic!("{other}"),
             };
             // Imports are resolved against the project tree.
@@ -507,11 +515,101 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rust_methods_are_told_apart_by_type() {
+        let g = Graph::of(&[("src/lib.rs",
+            "use std::sync::Arc;\nstruct A;\nimpl A { fn new() -> Self { A } fn get(&self) {} }\nstruct B { a: Option<Arc<A>> }\n\
+             impl B { fn get(&self) {}\n fn go(&self) {\n  self.get();\n  if let Some(a) = &self.a {\n   a.get();\n  }\n  self.a.as_ref().unwrap().get();\n }\n}\n\
+             fn run() {\n let a = A::new();\n a.get();\n assert!(matches!(a.get(), ()));\n vec![A::new()].iter().for_each(|x| x.get());\n}\n")]).await;
+        assert_eq!(g.callers("src/lib.rs::A::get").await, (at(&[
+            "src/lib.rs:9", "src/lib.rs:11", "src/lib.rs:16", "src/lib.rs:17", "src/lib.rs:18"]), vec![]));
+        assert_eq!(g.callers("src/lib.rs::B::get").await, (at(&["src/lib.rs:7"]), vec![]));
+    }
+
+    #[tokio::test]
+    async fn rust_paths_go_through_modules_crates_and_reexports() {
+        let g = Graph::of(&[
+            ("core/Cargo.toml", "[package]\nname = \"my-core\"\n"),
+            ("core/src/lib.rs", "mod run;\npub mod other;\npub use run::start;\n"),
+            ("core/src/run.rs", "pub fn start() {}\n"),
+            ("core/src/other.rs", "pub fn start() {}\nfn f() { super::run::start(); start(); crate::start(); }\n"),
+            ("app/Cargo.toml", "[package]\nname = \"app\"\n"),
+            ("app/src/main.rs", "use my_core::{other, start as go};\nfn main() {\n go();\n other::start();\n std::thread::start();\n}\n"),
+        ]).await;
+        assert_eq!(g.callers("core/src/run.rs::start").await, (at(&["app/src/main.rs:3", "core/src/other.rs:2", "core/src/other.rs:2"]), vec![]));
+        assert_eq!(g.callers("core/src/other.rs::start").await, (at(&["app/src/main.rs:4", "core/src/other.rs:2"]), vec![]));
+    }
+
+    #[tokio::test]
+    async fn rust_traits_reach_every_implementation_but_none_for_certain() {
+        let g = Graph::of(&[
+            ("src/lib.rs", "mod a;\npub trait Run { fn run(&self); }\nfn go(r: &dyn Run, a: a::A) {\n r.run();\n a.run();\n}\n"),
+            ("src/a.rs", "use crate::Run;\npub struct A;\nimpl Run for A { fn run(&self) {} }\npub struct B;\nimpl B { fn run(&self) {} }\n"),
+        ]).await;
+        assert_eq!(g.callers("src/lib.rs::Run::run").await.0, at(&["src/lib.rs:4"]));
+        assert_eq!(g.callers("src/a.rs::A::run").await, (at(&["src/lib.rs:5"]), at(&["src/lib.rs:4"])));
+        assert_eq!(g.callers("src/a.rs::B::run").await, (vec![], vec![]));
+    }
+
+    #[tokio::test]
+    async fn a_rust_field_and_the_method_named_like_it_are_not_confused() {
+        let g = Graph::of(&[("src/lib.rs",
+            "struct In;\nimpl In { fn hit(&self) {} }\nstruct Out { inner: In }\nimpl Out { fn inner(&self) -> Other { Other }\n}\n\
+             struct Other;\nimpl Other { fn hit(&self) {} }\nfn go(o: Out) {\n o.inner.hit();\n o.inner().hit();\n}\n")]).await;
+        assert_eq!(g.callers("src/lib.rs::In::hit").await, (at(&["src/lib.rs:9"]), vec![]));
+        assert_eq!(g.callers("src/lib.rs::Other::hit").await, (at(&["src/lib.rs:10"]), vec![]));
+    }
+
+    #[tokio::test]
+    async fn functions_handed_out_in_an_object_are_followed() {
+        let g = Graph::of(&[
+            ("use.ts", "export class User { save() {} }\nexport function useMenu(): Menu {\n  const user = new User()\n  function open() {}\n  \
+                const close = () => {}\n  return { open, shut: close, user, also() {} }\n}\nexport function open() {}\n"),
+            ("app.ts", "import { useMenu } from './use'\nconst { open, shut } = useMenu()\nopen()\nshut()\n\
+                const menu = useMenu()\nmenu.open()\nmenu.user.save()\nmenu.also()\nmenu.user()\n"),
+        ]).await;
+        assert_eq!(g.callers("use.ts::useMenu::open").await, (at(&["app.ts:3", "app.ts:6"]), vec![]));
+        assert_eq!(g.callers("use.ts::open").await, (vec![], vec![]));
+        assert_eq!(g.callers("use.ts::useMenu::close").await, (at(&["app.ts:4"]), vec![]));
+        assert_eq!(g.callers("use.ts::User::save").await, (at(&["app.ts:7"]), vec![]));
+        assert_eq!(g.callers("use.ts::useMenu::also").await, (at(&["app.ts:8"]), vec![]));
+        assert_eq!(g.callers("use.ts::User").await, (at(&["use.ts:3"]), vec![]));
+    }
+
+    #[tokio::test]
+    async fn awaited_imports_are_taken_apart() {
+        let g = Graph::of(&[
+            ("a.ts", "export function one() {}\nexport function two() {}\n"),
+            ("b.ts", "export function three() {}\n"),
+            ("use.ts", "const real = await load<typeof import('./a')>()\nconst [{ one }, , b] = await Promise.all([import('./a'), 1, import('./b')])\n\
+                one()\nb.three()\nconst { two } = anything()\ntwo()\nfunction last() {}\n"),
+        ]).await;
+        assert_eq!(g.callers("a.ts::one").await, (at(&["use.ts:3"]), vec![]));
+        assert_eq!(g.callers("b.ts::three").await, (at(&["use.ts:4"]), vec![]));
+        assert_eq!(g.callers("a.ts::two").await, (vec![], at(&["use.ts:6"])));
+        assert_eq!(g.callers("use.ts::last").await, (vec![], vec![]));
+    }
+
+    #[tokio::test]
+    async fn vue_components_and_what_they_call_are_found() {
+        let g = Graph::of(&[
+            ("src/api.ts", "export function load() {}\n"),
+            ("src/Other.vue", "<script setup>\nfunction save() {}\n</script>\n"),
+            ("src/Dialog.vue", "<template><b @click=\"save\">{{ load() }}</b></template>\n<script setup lang=\"ts\">\n\
+                import { load } from './api'\nfunction save() { load() }\n</script>\n"),
+            ("src/App.vue", "<template>\n <my-dialog/>\n</template>\n<script setup>\nimport MyDialog from './Dialog.vue'\n</script>\n"),
+        ]).await;
+        assert_eq!(g.callers("src/api.ts::load").await, (at(&["src/Dialog.vue:1", "src/Dialog.vue:4"]), vec![]));
+        assert_eq!(g.callers("src/Dialog.vue::save").await, (at(&["src/Dialog.vue:1"]), vec![]));
+        assert_eq!(g.callers("src/Other.vue::save").await, (vec![], vec![]));
+        assert_eq!(g.callers("src/Dialog.vue::Dialog").await, (at(&["src/App.vue:2"]), vec![]));
+    }
+
+    #[tokio::test]
     async fn languages_without_scope_analysis_are_certain_only_for_unique_names() {
-        let g = Graph::of(&[("a.rs",
-            "struct A;\nimpl A {\n    fn get(&self) {}\n}\nstruct B;\nimpl B {\n    fn get(&self) {}\n}\nfn solo() {}\nfn go(a: A) {\n    a.get();\n    solo();\n}\n")]).await;
-        assert_eq!(g.callers("a.rs::solo").await, (at(&["a.rs:12"]), vec![]));
-        assert_eq!(g.callers("a.rs::A::get").await, (vec![], at(&["a.rs:11"])));
+        let g = Graph::of(&[("a.go",
+            "package a\ntype A struct{}\nfunc (a A) Get() {}\ntype B struct{}\nfunc (b B) Get() {}\nfunc solo() {}\nfunc run(a A) {\n\ta.Get()\n\tsolo()\n}\n")]).await;
+        assert_eq!(g.callers("a.go::solo").await, (at(&["a.go:9"]), vec![]));
+        assert_eq!(g.callers("a.go::Get").await, (vec![], at(&["a.go:8"])));
     }
 
     #[tokio::test]

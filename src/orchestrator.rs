@@ -244,10 +244,14 @@ impl IndexOrchestrator {
             return Ok(());
         }
         let state = crate::indexer::IndexState::load(&self.paths.state())?;
-        for rel in state.file_hashes.keys() {
-            let path = self.root.join(rel);
+        for path in crate::indexer::scan_files(&self.root, &self.config.indexing)? {
+            let rel = path.strip_prefix(&self.root).unwrap_or(&path).to_string_lossy().to_string();
+            // Files that were never indexed are left to the next index run.
+            if !state.file_hashes.contains_key(&rel) {
+                continue;
+            }
             if let Ok(content) = tokio::fs::read_to_string(&path).await {
-                self.update_graph(rel, &content, language_of(&path)).await;
+                self.update_graph(&rel, &content, language_of(&path)).await;
             }
         }
         self.symbol_graph.mark_current().await

@@ -10,11 +10,11 @@ All notable changes to **ragpilot** are documented here. The format is based on
 - **Callers are resolved, not matched by name.** `nav_symbol_resolve`,
   `nav_call_graph`, `impact_analyze` and `review_semantic_diff` used to report
   every call of the same name, so each of five `get` methods listed the callers
-  of all five. In Python, TypeScript and JavaScript a call is now followed
-  through scopes, imports, re-exports, inheritance and known types to the
-  definition it reaches. On seven open-source projects, checked against the
-  TypeScript compiler and pyright, 9–36% of the reported caller files were
-  right before; 94–100% are now (`benchmark/call_accuracy`).
+  of all five. In Python, TypeScript, JavaScript, Vue and Rust a call is now
+  followed through scopes, imports, re-exports, inheritance and known types to
+  the definition it reaches. On open-source projects, checked against the
+  TypeScript compiler, pyright and rust-analyzer, 8–44% of the reported caller
+  files were right before; 94–100% are now (`benchmark/call_accuracy`).
 - **`called_by` is what is certain; `possible_callers` is the rest.** A call
   whose receiver type is unknown is listed apart (30 at most, with a count of
   the others) instead of passing for a caller. Other languages still match by
@@ -91,9 +91,17 @@ All notable changes to **ragpilot** are documented here. The format is based on
 - Calls at module level and in anonymous callbacks (tests, above all) and
   `new Foo()` are part of the symbol graph; so are TypeScript's generator
   functions, private methods and arrow-function class fields.
+- **Vue components.** Functions in `.vue` files are symbols, calls in the script
+  and in the template are edges, and a component is a symbol whose callers are
+  the templates that use it. Existing indexes pick this up on their own.
+- Rust calls inside macro arguments (`assert_eq!(f(), 1)`, `tokio::select!`).
 - `benchmark/call_accuracy`: measures reported callers against compilers.
 
 ### Fixed
+- A very deeply nested source file could overflow the stack and end the process.
+- Refreshing the graph reads only files the project scan finds, not whatever
+  paths `state.json` names.
+- `typeof import('…')` as a type argument hid the rest of a TypeScript file.
 - **An unreachable Qdrant broke the MCP session.** `qdrant-client` reports its
   server-version check with `println!` — onto stdout, the JSON-RPC channel — so
   "Failed to obtain server version…" landed between messages and the client

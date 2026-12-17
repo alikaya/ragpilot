@@ -296,7 +296,7 @@ fn lang_of(path: &str) -> &'static str {
     let ext = Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or("");
     match crate::indexer::file_language(ext) {
         // Only languages our parsers understand structurally.
-        l @ ("rust" | "python" | "javascript" | "typescript" | "go" | "java"
+        l @ ("rust" | "python" | "javascript" | "typescript" | "vue" | "go" | "java"
             | "kotlin" | "scala" | "ruby" | "php" | "swift" | "lua" | "gdscript" | "gdshader" | "qml") => l,
         _ => "",
     }

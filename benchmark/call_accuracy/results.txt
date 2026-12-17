@@ -13,14 +13,34 @@ flask       all          99.6%    92.7%          93.9%
 rich        all          94.5%    95.1%          98.9%
             unique       93.8%    97.0%          99.9%
             shared       96.2%    90.7%          96.5%
-hono        all          99.5%    87.4%          96.9%
-            unique       99.5%    97.0%          98.7%
-            shared       99.4%    72.8%          94.2%
+hono        all          99.5%    87.1%          96.4%
+            unique       99.9%    96.4%          98.0%
+            shared       98.6%    72.7%          93.8%
             15 definitions are not in the index (excluded directories, unusual syntax)
-h3          all          99.2%    91.6%          91.7%
-            unique       99.1%    99.9%          99.9%
-            shared       99.6%    71.6%          71.9%
+h3          all          99.7%    91.4%          91.5%
+            unique       99.7%    99.7%          99.7%
+            shared       99.6%    71.1%          71.4%
             8 definitions are not in the index (excluded directories, unusual syntax)
 zustand     all         100.0%   100.0%         100.0%
             unique      100.0%   100.0%         100.0%
             shared      100.0%   100.0%         100.0%
+vitepress   all          99.5%    94.6%          94.7%
+            unique       99.4%    93.9%          94.1%
+            shared      100.0%    98.8%          98.8%
+            26 definitions are not in the index (excluded directories, unusual syntax)
+slidev      all          98.8%    98.8%          99.4%
+            unique       99.8%    99.6%          99.9%
+            shared       94.6%    95.3%          97.3%
+ripgrep     all          99.7%    97.6%          99.8%
+            unique       99.8%    98.2%         100.0%
+            shared       99.7%    97.1%          99.7%
+mini-redis  all         100.0%    99.4%         100.0%
+            unique      100.0%    98.5%         100.0%
+            shared      100.0%   100.0%         100.0%
+bat         all          99.8%    97.1%          98.0%
+            unique       99.7%    96.0%          97.1%
+            shared      100.0%    99.4%         100.0%
+            22 definitions are not in the index (excluded directories, unusual syntax)
+axum        all          98.1%    84.8%          93.0%
+            unique       99.7%    93.0%          96.1%
+            shared       97.1%    80.2%          91.3%
