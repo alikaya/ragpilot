@@ -14,6 +14,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 use super::rust_std::{self, Wrapper};
 use super::symbol_graph::symbol_row;
+use crate::parser::js_package::{package_name, Package};
 use crate::parser::rust_scope::{GENERIC_RESULT, MACRO};
 use crate::parser::scope::{EXTERNAL, OPEN, UNKNOWN};
 use crate::parser::{CallRef, Symbol};
@@ -68,6 +69,14 @@ impl Landing {
 /// Re-exports, aliases and inheritance chains longer than this are given up on
 /// (they are usually cycles).
 const MAX_DEPTH: usize = 16;
+
+/// Kind of the facts that hold the project's `package.json` files.
+pub(super) const PACKAGE: &str = "package";
+
+const JS_SUFFIXES: [&str; 12] = [
+    "", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".vue", ".d.ts",
+    "/index.ts", "/index.tsx", "/index.js", "/index.mjs",
+];
 
 /// How many searches for `impl` blocks may be under way inside one another.
 const MAX_IMPL_SEARCHES: usize = 4;
@@ -655,44 +664,68 @@ impl<'c> Resolver<'c> {
         })
     }
 
-    fn js_module(&self, importer: &str, module: &str) -> Result<Entity> {
-        const SUFFIXES: [&str; 12] = [
-            "", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".vue", ".d.ts",
-            "/index.ts", "/index.tsx", "/index.js", "/index.mjs",
-        ];
+    /// The file an import of the project path `base` loads.
+    fn js_file(&self, base: &str) -> Result<Option<String>> {
         // `./x.js` is how TypeScript refers to `./x.ts`.
-        let stem = [".js", ".mjs", ".jsx"].iter().find_map(|e| module.strip_suffix(e));
-        let spellings = || std::iter::once(module).chain(stem);
-
-        if module.starts_with('.') {
-            let dir = importer.rsplit_once('/').map_or("", |(d, _)| d);
-            for spelling in spellings() {
-                let mut parts: Vec<&str> = dir.split('/').filter(|p| !p.is_empty()).collect();
-                for p in spelling.split('/') {
-                    match p {
-                        "" | "." => {}
-                        ".." => { parts.pop(); }
-                        p => parts.push(p),
-                    }
-                }
-                let base = parts.join("/");
-                for suffix in SUFFIXES {
-                    let file = if base.is_empty() { suffix.trim_start_matches('/').to_string() } else { format!("{base}{suffix}") };
-                    if self.file_exists(&file)? {
-                        return Ok(Entity::Module(file));
-                    }
+        let stem = [".js", ".mjs", ".jsx"].iter().find_map(|e| base.strip_suffix(e));
+        for base in std::iter::once(base).chain(stem) {
+            for suffix in JS_SUFFIXES {
+                let file = if base.is_empty() { suffix.trim_start_matches('/').to_string() } else { format!("{base}{suffix}") };
+                if self.file_exists(&file)? {
+                    return Ok(Some(file));
                 }
             }
-            return Ok(Entity::Unknown);
+        }
+        Ok(None)
+    }
+
+    /// The file a package of this project means by `module`. `None` if no
+    /// package here has that name.
+    fn own_package(&self, module: &str) -> Result<Option<Entity>> {
+        let manifests = self.facts(PACKAGE, package_name(module))?;
+        if manifests.is_empty() {
+            return Ok(None);
+        }
+        let mut found = HashSet::new();
+        for package in manifests.iter().filter_map(|m| serde_json::from_str::<Package>(m).ok()) {
+            for file in package.files(module) {
+                if let Some(file) = self.js_file(&file)? {
+                    found.insert(file);
+                    break;
+                }
+            }
+        }
+        let mut found = found.into_iter();
+        // The code is in the project even when it cannot be told where.
+        Ok(Some(match (found.next(), found.next()) {
+            (Some(file), None) => Entity::Module(file),
+            _ => Entity::Unknown,
+        }))
+    }
+
+    fn js_module(&self, importer: &str, module: &str) -> Result<Entity> {
+        if module.starts_with('.') {
+            let mut parts: Vec<&str> = importer.rsplit_once('/').map_or("", |(d, _)| d).split('/').filter(|p| !p.is_empty()).collect();
+            for p in module.split('/') {
+                match p {
+                    "" | "." => {}
+                    ".." => { parts.pop(); }
+                    p => parts.push(p),
+                }
+            }
+            return Ok(self.js_file(&parts.join("/"))?.map_or(Entity::Unknown, Entity::Module));
+        }
+        if let Some(entity) = self.own_package(module)? {
+            return Ok(entity);
         }
         // Path aliases: what they map to is configuration we do not read, but
         // the rest of the path is usually enough to find the file.
         let alias = ["@/", "~/", "~~/", "@@/", "#/", "$lib/"].iter().find_map(|a| module.strip_prefix(a));
         if let Some(tail) = alias.or_else(|| module.starts_with("src/").then_some(module)) {
-            let tails: Vec<String> = SUFFIXES.iter().map(|s| format!("{tail}{s}")).collect();
+            let tails: Vec<String> = JS_SUFFIXES.iter().map(|s| format!("{tail}{s}")).collect();
             return Ok(self.file_ending(&tails)?.map_or(Entity::Unknown, Entity::Module));
         }
-        // `@scope/x` and `#x` may be workspace packages or custom aliases.
+        // `@scope/x` and `#x` may be custom aliases.
         Ok(if module.starts_with(['@', '#', '~']) { Entity::Unknown } else { Entity::External })
     }
 

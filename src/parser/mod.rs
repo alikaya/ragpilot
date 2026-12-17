@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+pub mod js_package;
 pub mod regex_parser;
 pub mod rust_scope;
 pub mod scope;

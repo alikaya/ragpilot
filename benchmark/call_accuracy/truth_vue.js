@@ -6,11 +6,11 @@
 // the component it names (the definition is the file, under its name).
 const ts = require('typescript'), fs = require('fs'), path = require('path'), cp = require('child_process');
 const vue = require('@vue/language-core'), {proxyCreateProgram} = require('@volar/typescript');
-const root = path.resolve(process.argv[2]);
+const root = path.resolve(process.argv[2]), paths = require('./own_packages')(root);
 const files = cp.execSync("git ls-files '*.ts' '*.tsx' '*.js' '*.vue'", {cwd: root, maxBuffer: 1 << 28}).toString().trim().split('\n')
   .filter(f => !f.endsWith('.d.ts') && !/\.min\.js$/.test(f)).map(f => path.join(root, f)).filter(f => fs.existsSync(f));
 const opts = {target: ts.ScriptTarget.ESNext, module: ts.ModuleKind.ESNext, moduleResolution: ts.ModuleResolutionKind.Bundler, allowJs: true, checkJs: true,
-  allowImportingTsExtensions: true, noEmit: true, jsx: ts.JsxEmit.Preserve, strict: true, skipLibCheck: true, types: [], allowNonTsExtensions: true,
+  allowImportingTsExtensions: true, noEmit: true, paths, jsx: ts.JsxEmit.Preserve, strict: true, skipLibCheck: true, types: [], allowNonTsExtensions: true,
   lib: ['lib.esnext.d.ts','lib.dom.d.ts','lib.dom.iterable.d.ts']};
 let language;
 const createProgram = proxyCreateProgram(ts, ts.createProgram, (ts, o) => ({
@@ -114,5 +114,6 @@ function tags(f) {
 for (const f of files) { visitC(prog.getSourceFile(f)); if (f.endsWith('.vue')) tags(f); }
 const out = Object.entries(defs).map(([k, d]) => ({...d, calls: calls[k] || []}));
 fs.writeFileSync(process.argv[3], JSON.stringify(out));
+fs.writeFileSync(process.argv[3] + '.files', JSON.stringify(files.map(rel)));
 const inVue = out.reduce((a, d) => a + d.calls.filter(c => c.path.endsWith('.vue')).length, 0);
 console.log(rel(root) || root, 'definitions', out.length, 'called', out.filter(d => d.calls.length).length, 'calls', out.reduce((a, d) => a + d.calls.length, 0), 'from components', inVue);

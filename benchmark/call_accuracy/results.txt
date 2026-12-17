@@ -1,4 +1,5 @@
-Call accuracy, 2026-12-17 (run.sh; counted per caller file)
+Call accuracy, 2026-12-17 (run.sh; counted per caller file). JavaScript, TypeScript
+and Vue projects: 0.12.1. Python and Rust: 0.12.0, whose resolution is unchanged.
 
                      precision   recall  with possible
 httpx       all         100.0%    95.5%          99.0%
@@ -13,9 +14,9 @@ flask       all          99.6%    92.7%          93.9%
 rich        all          94.5%    95.1%          98.9%
             unique       93.8%    97.0%          99.9%
             shared       96.2%    90.7%          96.5%
-hono        all          99.5%    87.1%          96.4%
-            unique       99.9%    96.4%          98.0%
-            shared       98.6%    72.7%          93.8%
+hono        all          99.5%    84.6%          96.4%
+            unique       99.9%    95.7%          97.9%
+            shared       98.7%    69.2%          94.2%
             15 definitions are not in the index (excluded directories, unusual syntax)
 h3          all          99.7%    91.4%          91.5%
             unique       99.7%    99.7%          99.7%
@@ -24,13 +25,17 @@ h3          all          99.7%    91.4%          91.5%
 zustand     all         100.0%   100.0%         100.0%
             unique      100.0%   100.0%         100.0%
             shared      100.0%   100.0%         100.0%
-vitepress   all          99.5%    94.6%          94.7%
-            unique       99.4%    93.9%          94.1%
+zod         all          99.4%    93.5%          95.3%
+            unique       98.4%    95.3%          96.6%
+            shared       99.8%    92.9%          94.7%
+            48 definitions are not in the index (excluded directories, unusual syntax)
+vitepress   all          99.5%    86.7%          90.2%
+            unique       99.4%    85.1%          89.1%
             shared      100.0%    98.8%          98.8%
             26 definitions are not in the index (excluded directories, unusual syntax)
-slidev      all          98.8%    98.8%          99.4%
-            unique       99.8%    99.6%          99.9%
-            shared       94.6%    95.3%          97.3%
+slidev      all          98.9%    96.6%          97.5%
+            unique       99.8%    99.1%          99.9%
+            shared       95.4%    87.6%          89.2%
 ripgrep     all          99.7%    97.6%          99.8%
             unique       99.8%    98.2%         100.0%
             shared       99.7%    97.1%          99.7%

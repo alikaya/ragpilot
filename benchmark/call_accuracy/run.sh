@@ -25,6 +25,7 @@ rich      py https://github.com/Textualize/rich   7d1483398facc2a90e7dd247cf5a35
 hono      ts https://github.com/honojs/hono       aa9467bcdbb4fc82e2b94c12d6d7cf2692c432d6
 h3        ts https://github.com/h3js/h3           ce221eac342d83b63cc7e731f4aac569b9154751
 zustand   ts https://github.com/pmndrs/zustand    e76346b36c1e29e4de747996748fda3b22cda6d9
+zod       ts https://github.com/colinhacks/zod    e3309646b9165cffa3e0af305d9c01f6167bc2da
 vitepress vue https://github.com/vuejs/vitepress  9ef5c7c7c58a90a8de7db6a799c9e8b8e06c257f
 slidev    vue https://github.com/slidevjs/slidev  5bbb54da59e6729da04a6e79632f45840879ee9b
 ripgrep   rs https://github.com/BurntSushi/ripgrep 3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f
@@ -35,7 +36,7 @@ axum      rs https://github.com/tokio-rs/axum     b04b2988591c79793d964ebdac2b50
 
 export RAGPILOT_DATA_DIR="$WORK/data"
 mkdir -p "$WORK/repos" "$WORK/truth"
-cp "$HERE"/package.json "$HERE"/truth_* "$WORK/truth/"
+cp "$HERE"/package.json "$HERE"/truth_* "$HERE"/own_packages.js "$WORK/truth/"
 [ -d "$WORK/truth/node_modules" ] || npm install --silent --prefix "$WORK/truth"
 
 # Components import `vue`; its types are looked for next to the projects.

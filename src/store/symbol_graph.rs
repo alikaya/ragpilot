@@ -2,9 +2,10 @@ use anyhow::Result;
 use rusqlite::params;
 use std::path::PathBuf;
 
+use crate::parser::js_package::Package;
 use crate::parser::scope::leaf_of;
 use crate::parser::{CallRef, ParsedFile, Symbol};
-use super::resolver::{Confidence, Resolver};
+use super::resolver::{Confidence, Resolver, PACKAGE};
 use super::sqlite::{open_conn, GRAPH_VERSION};
 
 pub struct SymbolGraphStore {
@@ -150,6 +151,23 @@ impl SymbolGraphStore {
         }).await
     }
 
+    /// Replace what is known about the project's own JavaScript packages. Kept
+    /// apart from the rows of any file: a manifest counts even where the index
+    /// settings leave it out.
+    pub async fn set_packages(&self, packages: Vec<Package>) -> Result<()> {
+        self.with_conn(move |conn| {
+            let tx = conn.transaction()?;
+            tx.execute("DELETE FROM symbol_facts WHERE path = '' AND kind = ?1", [PACKAGE])?;
+            for package in &packages {
+                tx.execute(
+                    "INSERT OR IGNORE INTO symbol_facts (path, kind, subject, target, leaf) VALUES ('', ?1, ?2, ?3, '')",
+                    params![PACKAGE, package.name, serde_json::to_string(package)?],
+                )?;
+            }
+            Ok(tx.commit()?)
+        }).await
+    }
+
     /// Remove everything recorded for a deleted/moved file.
     pub async fn remove(&self, path: &str) -> Result<()> {
         let path = path.to_string();
@@ -180,7 +198,7 @@ impl SymbolGraphStore {
             let keep: std::collections::HashSet<String> = keep.into_iter().collect();
 
             let paths: Vec<String> = {
-                let mut stmt = conn.prepare("SELECT path FROM symbols UNION SELECT path FROM symbol_facts")?;
+                let mut stmt = conn.prepare("SELECT path FROM symbols UNION SELECT path FROM symbol_facts WHERE path != ''")?;
                 let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
                 rows.collect::<rusqlite::Result<_>>()?
             };
@@ -412,6 +430,33 @@ mod tests {
 
     fn at(places: &[&str]) -> Vec<String> {
         places.iter().map(|p| p.to_string()).collect()
+    }
+
+    #[tokio::test]
+    async fn a_package_imported_by_its_own_name_is_not_outside_the_project() {
+        let g = Graph::of(&[
+            ("packages/zod/src/v4/index.ts", "export * from './schemas.js';\n"),
+            ("packages/zod/src/v4/schemas.ts", "export function string() {}\nexport class Doc { write() {} }\n"),
+            ("packages/zod/src/hidden.ts", "export function secret() {}\n"),
+            ("packages/zod/tests/a.test.ts", "import * as z from 'zod/v4';\nimport { string, Doc } from 'zod/v4';\nz.string();\nstring();\nnew Doc().write();\n"),
+            ("packages/bench/b.ts", "import { secret } from 'zod/unlisted';\nimport { string } from 'other';\nsecret();\nstring();\n"),
+        ]).await;
+        let string = "packages/zod/src/v4/schemas.ts::string";
+        // As it was: taken for a library, without even a possible caller.
+        assert_eq!(g.callers(string).await, (vec![], vec![]));
+
+        let manifest = r#"{"name": "zod", "exports": {"./v4": {"types": "./dist/v4/index.d.ts", "import": "./dist/v4/index.js"}}}"#;
+        g.store.set_packages(vec![Package::read("packages/zod/package.json", manifest).unwrap()]).await.unwrap();
+        assert_eq!(g.callers(string).await, (at(&["packages/zod/tests/a.test.ts:3", "packages/zod/tests/a.test.ts:4"]), vec![]));
+        assert_eq!(g.callers("packages/zod/src/v4/schemas.ts::Doc::write").await.0, at(&["packages/zod/tests/a.test.ts:5"]));
+        // Nothing says what this subpath is: possible, not silently dropped.
+        assert_eq!(g.callers("packages/zod/src/hidden.ts::secret").await, (vec![], at(&["packages/bench/b.ts:3"])));
+
+        // Rows of the project outlive the clean-up of files, not their own update.
+        g.store.prune_except(vec!["packages/zod/src/v4/index.ts".into(), "packages/zod/src/v4/schemas.ts".into(), "packages/zod/tests/a.test.ts".into()]).await.unwrap();
+        assert_eq!(g.callers(string).await.0.len(), 2);
+        g.store.set_packages(vec![]).await.unwrap();
+        assert_eq!(g.callers(string).await, (vec![], vec![]));
     }
 
     #[tokio::test]

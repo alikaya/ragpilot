@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use serde_json::json;
 
@@ -9,7 +9,7 @@ use crate::parser::{CallRef, Symbol};
 pub fn tool_definitions() -> Vec<serde_json::Value> {
     vec![json!({
         "name": "impact_analyze",
-        "description": "What a change to these symbols or files would affect, transitively (call graph + imports). Use before refactoring.",
+        "description": "What a change to these symbols or files would affect, transitively. affected_files hold callers; importing_files only import a changed file (directly or through others) and may not use the symbol. Use before refactoring.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -129,21 +129,10 @@ pub async fn analyze(req: &McpRequest, args: &serde_json::Value, ctx: &McpContex
         frontier = next;
     }
 
-    // ── File-level impact: caller files + import-graph dependents ──────────
-    let mut affected_files: HashSet<String> = affected
-        .iter()
-        .map(|a| a.path.clone())
-        .filter(|p| !all_changed.contains(p))
-        .collect();
-    if let Ok(import_affected) = ctx.impact_index.get_affected_transitive(&all_changed, max_hops).await {
-        for f in import_affected {
-            if !all_changed.contains(&f) {
-                affected_files.insert(f);
-            }
-        }
-    }
-    let mut affected_files: Vec<String> = affected_files.into_iter().collect();
-    affected_files.sort();
+    // ── File-level impact: caller files, and apart from them the files that
+    // only import a changed file ────────────────────────────────────────────
+    let importers = ctx.impact_index.get_affected_transitive(&all_changed, max_hops).await.unwrap_or_default();
+    let (affected_files, importing_files) = split_files(affected.iter().map(|a| a.path.clone()), importers, &all_changed);
 
     // ── Breaking signals: per changed symbol, its real direct callers ──────
     let mut breaking_signals: Vec<String> = Vec::new();
@@ -202,10 +191,32 @@ pub async fn analyze(req: &McpRequest, args: &serde_json::Value, ctx: &McpContex
     let output = json!({
         "changed_paths":     all_changed,
         "affected_files":    affected_files,
+        "importing_files":   importing_files,
         "affected_symbols":  affected_symbols,
         "breaking_signals":  breaking_signals,
         "truncated":         truncated,
     });
 
     McpResponse::tool_text(req.id.clone(), serde_json::to_string_pretty(&output).unwrap_or_default())
+}
+
+/// `(files with callers, files that merely import)`, sorted, without the
+/// changed files themselves.
+fn split_files(callers: impl Iterator<Item = String>, importers: Vec<String>, changed: &[String]) -> (Vec<String>, Vec<String>) {
+    let callers: BTreeSet<String> = callers.filter(|f| !changed.contains(f)).collect();
+    let importers: BTreeSet<String> = importers.into_iter().filter(|f| !changed.contains(f) && !callers.contains(f)).collect();
+    (callers.into_iter().collect(), importers.into_iter().collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_files;
+
+    #[test]
+    fn files_that_only_import_are_listed_apart() {
+        let list = |files: &[&str]| files.iter().map(|f| f.to_string()).collect::<Vec<_>>();
+        let (callers, importers) = split_files(
+            list(&["b.ts", "a.ts", "b.ts", "changed.ts"]).into_iter(), list(&["c.ts", "a.ts", "changed.ts"]), &list(&["changed.ts"]));
+        assert_eq!((callers, importers), (list(&["a.ts", "b.ts"]), list(&["c.ts"])));
+    }
 }

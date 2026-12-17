@@ -24,7 +24,7 @@ Provides tools to AI agents — Claude Code, Codex, Cursor, VS Code, opencode, A
 - **Impact analysis** — Show which files would be affected before refactoring
 - **Context bundling** — Complete context in a single call with token budgeting
 - **Incremental indexing** — Re-index only changed files
-- **Real-time watching** — Automatically detect file changes while the MCP server is running
+- **Real-time watching** (opt-in) — Re-index files as they change while the MCP server is running
 - **Multiple embeddings** — Local (fastembed) or API (OpenAI, Cohere, Jina)
 - **Multi-client setup** — One-command MCP registration for Claude Code, Codex, Cursor, VS Code, and opencode (plus paste-in snippets for the global-only Windsurf & Antigravity CLI) via `ragpilot init <dir> <agent>`
 
@@ -424,8 +424,8 @@ exclude_dirs  = ["target", "node_modules", ".git"]
 # include_dirs = ["src", "lib"]   # if empty, the entire project is indexed
 
 [watcher]
-enabled     = true    # Automatically detect changes while MCP is running
-debounce_ms = 500
+enabled     = false   # true: re-index files as they change while MCP is running
+debounce_ms = 2000
 
 [symbol_graph]
 enabled   = true

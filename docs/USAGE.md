@@ -64,10 +64,11 @@ cd /your/project
 ragpilot init
 
 # 2. Start Claude Code — the MCP server activates automatically
-# 3. Watch mode (auto-enabled within MCP): changed files are re-indexed instantly
-
-# Subsequent updates
+# 3. After edits: the agent calls rag_ensure_index, or run
 ragpilot update
+
+# Optional: `enabled = true` under [watcher] in config.toml re-indexes files as
+# they change while the MCP server runs. Every open session watches on its own.
 
 # Check status
 ragpilot status
@@ -194,8 +195,8 @@ bundle_budget_tokens = 6000   # context_bundle max tokens
 # ─── File Watcher ────────────────────────────────────────────────────────────
 
 [watcher]
-enabled     = true   # Auto re-index changed files while MCP server is running
-debounce_ms = 500    # batch multiple changes after this delay
+enabled     = false  # true: re-index files as they change while the MCP server is running
+debounce_ms = 2000   # batch multiple changes after this delay
 
 # ─── Symbol Graph ────────────────────────────────────────────────────────────
 
@@ -487,7 +488,9 @@ Calculates which files and symbols would be affected when the given symbols or f
   "affected_files": [
     "src/mcp/tools/rag.rs",
     "src/mcp/tools/context.rs",
-    "src/orchestrator.rs",
+    "src/orchestrator.rs"
+  ],
+  "importing_files": [
     "src/store/qdrant.rs"
   ],
   "affected_symbols": [
@@ -499,6 +502,8 @@ Calculates which files and symbols would be affected when the given symbols or f
   ]
 }
 ```
+
+`affected_files` contain a caller, direct or through other callers. `importing_files` only import a changed file, directly or through others: worth a look when a type or constant changes, usually not when a function does.
 
 `breaking_signals` indicates that modifying public APIs (functions, structs, traits) could break dependent files. Only certain callers are followed (see [`nav_symbol_resolve`](#navsymbol_resolve)); when there are possible ones too, a signal says how many.
 

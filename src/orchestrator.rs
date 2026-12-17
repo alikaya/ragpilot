@@ -9,11 +9,15 @@ use tokio::task::JoinSet;
 use crate::config::Config;
 use crate::embedder::Embedder;
 use crate::indexer::{chunk_text, compute_hash, content_type_for, extract_symbol, file_language};
+use crate::parser::js_package::Package;
 use crate::parser::{Parser, TreeSitterParser};
 use crate::store::impact_index::ImpactIndexStore;
 use crate::store::project_tree::{node_from_path, ProjectTreeStore};
 use crate::store::symbol_graph::SymbolGraphStore;
 use crate::store::{Chunk, VectorStore};
+
+/// Larger manifests are generated or hostile.
+const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 
 pub struct EnsureIndexResult {
     pub dirty_count: usize,
@@ -217,6 +221,26 @@ impl IndexOrchestrator {
             .unwrap_or_else(|e| tracing::warn!("impact_index update: {e}"));
     }
 
+    /// Read the `package.json` of every package `files` belong to. They are
+    /// looked for above the files rather than in the index, which often leaves
+    /// them out (`include_dirs = ["src"]`).
+    async fn update_packages(&self, files: impl Iterator<Item = &String>) {
+        let dirs: std::collections::BTreeSet<&Path> = files.flat_map(|f| Path::new(f).ancestors().skip(1)).collect();
+        let Ok(root) = self.root.canonicalize() else { return };
+        let packages = dirs.into_iter().filter_map(|dir| {
+            let rel = dir.join("package.json");
+            // The list of files may come from disk: stay inside the project.
+            let file = self.root.join(&rel).canonicalize().ok().filter(|f| f.starts_with(&root))?;
+            let meta = std::fs::metadata(&file).ok()?;
+            if !meta.is_file() || meta.len() > MAX_MANIFEST_BYTES {
+                return None;
+            }
+            Package::read(&rel.to_string_lossy(), &std::fs::read_to_string(&file).ok()?)
+        }).collect();
+        self.symbol_graph.set_packages(packages).await
+            .unwrap_or_else(|e| tracing::warn!("symbol_graph packages: {e}"));
+    }
+
     async fn remove_file(&self, rel_str: &str) {
         let _ = self.vector_store.delete_by_source(rel_str).await;
         let _ = self.project_tree.remove(rel_str).await;
@@ -240,10 +264,14 @@ impl IndexOrchestrator {
     /// writer would write, and a lock left behind by a client that kills its
     /// server at startup would block indexing for good.
     pub async fn refresh_graph(&self) -> Result<()> {
-        if !self.config.symbol_graph.enabled || !self.symbol_graph.is_outdated().await? {
+        if !self.config.symbol_graph.enabled {
             return Ok(());
         }
         let state = crate::indexer::IndexState::load(&self.paths.state())?;
+        self.update_packages(state.file_hashes.keys()).await;
+        if !self.symbol_graph.is_outdated().await? {
+            return Ok(());
+        }
         for path in crate::indexer::scan_files(&self.root, &self.config.indexing)? {
             let rel = path.strip_prefix(&self.root).unwrap_or(&path).to_string_lossy().to_string();
             // Files that were never indexed are left to the next index run.
@@ -371,6 +399,9 @@ impl IndexOrchestrator {
             bar.finish_with_message(format!("{} files indexed", indexed));
         }
 
+        if self.config.symbol_graph.enabled {
+            self.update_packages(new_hashes.keys()).await;
+        }
         if rebuild_graph {
             self.symbol_graph.mark_current().await?;
         }

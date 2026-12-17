@@ -6,6 +6,30 @@ All notable changes to **ragpilot** are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+- **Callers that import the project by its own name were dropped.** Tests,
+  examples and sibling packages of a monorepo write `import { z } from
+  'zod/v4'`; 0.12.0 took that for a library and did not list the call even
+  under `possible_callers` — 0.11.0, matching by name, still had. The
+  `package.json` files of the project now say what such a name stands for
+  (`exports`, conditions and patterns included, built files traced back to
+  their source). Where they do not, the call is listed as possible. The
+  manifests are read even when the index settings leave them out, and existing
+  indexes pick them up when the MCP server starts, without re-indexing.
+- The docs said the file watcher runs by default. It is off unless `[watcher]`
+  sets `enabled = true`, and stays so: every open session would watch and
+  re-index on its own.
+
+### Changed
+- `impact_analyze` lists files that only import a changed file under
+  `importing_files`; `affected_files` now holds files with callers and nothing
+  else.
+- `benchmark/call_accuracy` resolves imports of a project's own packages. It
+  left those calls out of the comparison, so the share of callers found in
+  JavaScript, TypeScript and Vue projects was overstated for 0.12.0: measured
+  again it is 81–92% rather than 87–100%, and 43% on zod, which is now part of
+  the benchmark. With this release it is 85–100% (zod 94%).
+
 ## [0.12.0] — 2026-12-17
 
 ### Changed

@@ -98,7 +98,8 @@ CREATE TABLE IF NOT EXISTS symbol_imports (
 );
 CREATE INDEX IF NOT EXISTS idx_imports_module ON symbol_imports(from_module);
 
--- What a file contributes to call resolution. kind: 'import' | 'type' | 'base';
+-- What a file contributes to call resolution. kind: 'import' | 'type' | 'base' …
+-- ('package' belongs to the project: its path is empty, its target is JSON);
 -- subject is a local name for imports, a symbol id otherwise. leaf is the last
 -- name in target, to find what a definition is renamed to.
 CREATE TABLE IF NOT EXISTS symbol_facts (
