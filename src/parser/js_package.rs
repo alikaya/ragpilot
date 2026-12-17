@@ -24,11 +24,21 @@ const CODE: [&str; 9] = [".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", "
 /// Folders builds write to; what is below them usually mirrors `src/`.
 const OUTPUT: [&str; 9] = ["dist", "lib", "build", "out", "output", "esm", "cjs", "es", "types"];
 
+/// Limits on what a manifest may say; real ones stay far below. A pattern puts
+/// the import into every `*` of every file, so their product has to be small.
+const MAX_PATH: usize = 1024;
+const MAX_STARS: usize = 4;
+const MAX_FILES: usize = 32;
+
+fn is_sane(path: &str) -> bool {
+    path.len() <= MAX_PATH && path.matches('*').count() <= MAX_STARS
+}
+
 impl Package {
     /// `path` is the manifest's path in the project. `None` without a name.
     pub fn read(path: &str, manifest: &str) -> Option<Self> {
         let json: Value = serde_json::from_str(manifest).ok()?;
-        let name = json.get("name")?.as_str().filter(|n| !n.is_empty())?.to_string();
+        let name = json.get("name")?.as_str().filter(|n| !n.is_empty() && n.len() <= MAX_PATH)?.to_string();
         let dir = path.strip_suffix("package.json")?.to_string();
 
         let mut entries = Vec::new();
@@ -46,14 +56,16 @@ impl Package {
             .map(|(subpath, target)| {
                 let mut files = Vec::new();
                 leaves(target, &mut files);
+                files.retain(|f| is_sane(f));
+                files.truncate(MAX_FILES);
                 (subpath, files)
             })
             // `"./internal/*": null` hides files.
-            .filter(|(_, files)| !files.is_empty())
+            .filter(|(subpath, files)| is_sane(subpath) && !files.is_empty())
             .collect();
         if exports.is_none() {
             let main = ["source", "module", "main", "types", "typings"].iter()
-                .filter_map(|k| json.get(*k)?.as_str().map(String::from)).collect();
+                .filter_map(|k| json.get(*k)?.as_str().filter(|f| is_sane(f)).map(String::from)).collect();
             entries.push((".".to_string(), main));
         }
         for (subpath, files) in &mut entries {
@@ -65,7 +77,7 @@ impl Package {
     /// The files `module`, an import that starts with this package's name, may
     /// stand for: project paths, best guess first, some without an extension.
     pub fn files(&self, module: &str) -> Vec<String> {
-        let Some(rest) = module.strip_prefix(&self.name) else { return Vec::new() };
+        let Some(rest) = module.strip_prefix(&self.name).filter(|_| module.len() <= MAX_PATH) else { return Vec::new() };
         let subpath = format!(".{rest}");
         let in_dir = |file: &str| format!("{}{file}", self.dir);
         if let Some((_, files)) = self.entries.iter().find(|(key, _)| *key == subpath) {
@@ -163,6 +175,19 @@ mod tests {
         assert_eq!(first(m, "x/util"), ["packages/x/util", "packages/x/src/util"]);
         assert!(Package::read("package.json", r#"{"private": true}"#).is_none());
         assert!(Package::read("package.json", "{").is_none());
+    }
+
+    #[test]
+    fn a_pattern_cannot_blow_up() {
+        let stars = "*".repeat(400_000);
+        let many = vec!["\"./a/*.js\""; 10_000].join(",");
+        let m = format!(r#"{{"name": "x", "exports": {{"./s/*": "./{stars}", "./m/*": [{many}], "./ok/*": "./*/*.ts"}}}}"#);
+        let long = "y".repeat(400_000);
+        let size = |module: &str| first(&m, module).iter().map(String::len).sum::<usize>();
+        assert_eq!(size("x/s/y"), 0);
+        assert_eq!(size(&format!("x/m/{long}")), 0);
+        assert!(size(&format!("x/m/{}", &long[..900])) < 200_000);
+        assert!(first(&m, "x/ok/b").contains(&"packages/x/b/b.ts".into()));
     }
 
     #[test]
